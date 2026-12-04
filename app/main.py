@@ -19,6 +19,8 @@ from app.services.device_service import DeviceAlreadyExistsError, DeviceNotFound
 async def lifespan(app: FastAPI):
 	configure_logging()
 	db_models.Base.metadata.create_all(bind=engine)
+	for index in db_models.AlertRow.__table__.indexes:
+		index.create(bind=engine, checkfirst=True)
 	yield
 
 

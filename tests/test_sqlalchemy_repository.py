@@ -223,8 +223,18 @@ def test_database_device_list_filters_and_pages(database_client, session_factory
     offline = database_client.get("/devices", params={"status": "offline"}).json()
     assert len(offline) == 4
     assert all(device["status"] == "offline" for device in offline)
+    online = database_client.get("/devices", params={"status": "online"}).json()
+    assert len(online) == 11
+    assert all(device["status"] == "online" for device in online)
+    for device_type in ("router", "switch", "server"):
+        typed = database_client.get("/devices", params={"device_type": device_type}).json()
+        assert len(typed) == 5
+        assert all(device["device_type"] == device_type for device in typed)
     routers = database_client.get("/devices", params={"device_type": "router", "search": "bRaNcH"}).json()
     assert [device["name"] for device in routers] == ["Branch-Router-02"]
+    combined = database_client.get("/devices", params={"status": "offline", "device_type": "router", "search": "branch"}).json()
+    assert [device["name"] for device in combined] == ["Branch-Router-02"]
+    assert database_client.get("/devices", params={"search": "NoSuchDevice"}).json() == []
     page = database_client.get("/devices", params={"limit": 5, "offset": 2}).json()
     assert page == all_devices[2:7]
     assert database_client.get("/devices", params={"offset": 3}).json() == all_devices[3:]
@@ -336,6 +346,39 @@ def test_database_api_commits_and_preserves_contract(database_client, session_fa
         service = DeviceService(SQLAlchemyDeviceRepository(session))
         assert service.get("RTR-101").status == "offline"
         assert len(service.list_alerts()) == 1
+
+
+@pytest.mark.parametrize(
+    ("changes", "field"),
+    [
+        ({"name": ""}, "name"),
+        ({"device_type": "printer"}, "device_type"),
+        ({"ip_address": "256.0.0.1"}, "ip_address"),
+        ({"ip_address": "2001:db8::1"}, "ip_address"),
+    ],
+)
+def test_registration_validation_reports_invalid_field(database_client, changes, field):
+    device = {"device_id": "RTR-1", "name": "Router", "device_type": "router", "ip_address": "192.0.2.1"}
+    response = database_client.post("/devices", json={**device, **changes}, headers={"X-Request-ID": "validation-check"})
+    assert response.status_code == 422
+    assert response.headers["X-Request-ID"] == "validation-check"
+    assert any(error["loc"][-1] == field and error["msg"] for error in response.json()["detail"])
+    assert database_client.get("/devices").json() == []
+
+
+def test_registration_persists_and_duplicate_id_preserves_existing_device(database_client, session_factory):
+    device = {"device_id": "RTR-1", "name": "Router", "device_type": "router", "ip_address": "192.0.2.1"}
+    response = database_client.post("/devices", json=device, headers={"X-Request-ID": "register-check"})
+    assert response.status_code == 201
+    assert response.headers["X-Request-ID"] == "register-check"
+    assert response.json() == {**device, "status": "online"}
+
+    duplicate = database_client.post("/devices", json={**device, "name": "Other", "ip_address": "192.0.2.2"})
+    assert duplicate.status_code == 409
+    assert duplicate.json() == {"detail": "Device RTR-1 already exists"}
+    with session_factory() as session:
+        persisted = SQLAlchemyDeviceRepository(session).get_device("RTR-1")
+        assert persisted.model_dump(mode="json") == {**device, "status": "online"}
 
 
 def test_database_api_keeps_data_across_app_lifespans(session_factory, database_session_override):

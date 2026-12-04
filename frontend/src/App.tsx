@@ -26,10 +26,24 @@ type Device = {
   status: DeviceStatus
 }
 
+type DeviceAnalytics = {
+  device_totals: { total_devices: number; online_count: number; offline_count: number }
+  device_type_counts: { device_type: DeviceType; total: number; online: number; offline: number }[]
+  alert_totals: { total_alerts: number; repeated_device_count: number }
+  alert_counts_by_device: { device_id: string; device_name: string; alert_count: number }[]
+  repeated_alert_devices: { device_id: string; device_name: string; alert_count: number }[]
+  latest_alerts: { id: number; device_id: string; device_name: string; message: string; timestamp: string }[]
+}
+
 type InventoryState =
   | { kind: 'loading' }
   | { kind: 'error' }
   | { kind: 'ready'; devices: Device[]; updatedAt: Date }
+
+type AnalyticsState =
+  | { kind: 'loading' }
+  | { kind: 'error' }
+  | { kind: 'ready'; analytics: DeviceAnalytics }
 
 type FilteredInventory = {
   query: string
@@ -59,6 +73,48 @@ async function fetchDevices(signal: AbortSignal, query = ''): Promise<Device[]> 
   return data
 }
 
+function isDeviceAnalytics(value: unknown): value is DeviceAnalytics {
+  if (typeof value !== 'object' || value === null) return false
+  const analytics = value as Record<string, unknown>
+  const isCount = (item: unknown): item is number => Number.isInteger(item) && (item as number) >= 0
+  const isDeviceCount = (item: unknown): boolean => {
+    if (typeof item !== 'object' || item === null) return false
+    const row = item as Record<string, unknown>
+    return typeof row.device_id === 'string' && typeof row.device_name === 'string' && isCount(row.alert_count)
+  }
+  const totals = analytics.device_totals as Record<string, unknown> | null
+  const alertTotals = analytics.alert_totals as Record<string, unknown> | null
+  return (
+    totals !== null && typeof totals === 'object' &&
+    isCount(totals.total_devices) && isCount(totals.online_count) && isCount(totals.offline_count) &&
+    alertTotals !== null && typeof alertTotals === 'object' &&
+    isCount(alertTotals.total_alerts) && isCount(alertTotals.repeated_device_count) &&
+    Array.isArray(analytics.device_type_counts) && analytics.device_type_counts.every((item) => {
+      if (typeof item !== 'object' || item === null) return false
+      const row = item as Record<string, unknown>
+      return (row.device_type === 'router' || row.device_type === 'switch' || row.device_type === 'server') &&
+        isCount(row.total) && isCount(row.online) && isCount(row.offline)
+    }) &&
+    Array.isArray(analytics.alert_counts_by_device) && analytics.alert_counts_by_device.every(isDeviceCount) &&
+    Array.isArray(analytics.repeated_alert_devices) && analytics.repeated_alert_devices.every(isDeviceCount) &&
+    Array.isArray(analytics.latest_alerts) && analytics.latest_alerts.every((item) => {
+      if (typeof item !== 'object' || item === null) return false
+      const row = item as Record<string, unknown>
+      return Number.isInteger(row.id) && typeof row.device_id === 'string' &&
+        typeof row.device_name === 'string' && typeof row.message === 'string' &&
+        typeof row.timestamp === 'string' && !Number.isNaN(Date.parse(row.timestamp))
+    })
+  )
+}
+
+async function fetchDeviceAnalytics(signal: AbortSignal): Promise<DeviceAnalytics> {
+  const response = await fetch('/analytics/devices', { signal })
+  if (!response.ok) throw new Error('Unable to load analytics')
+  const data: unknown = await response.json()
+  if (!isDeviceAnalytics(data)) throw new Error('Invalid analytics response')
+  return data
+}
+
 function DeviceIcon({ type }: { type: DeviceType }) {
   if (type === 'router') return <Router size={16} aria-hidden="true" />
   if (type === 'switch') return <Network size={16} aria-hidden="true" />
@@ -67,6 +123,7 @@ function DeviceIcon({ type }: { type: DeviceType }) {
 
 function App() {
   const [inventory, setInventory] = useState<InventoryState>({ kind: 'loading' })
+  const [analyticsState, setAnalyticsState] = useState<AnalyticsState>({ kind: 'loading' })
   const [refreshKey, setRefreshKey] = useState(0)
   const [showAddDevice, setShowAddDevice] = useState(false)
   const [successMessage, setSuccessMessage] = useState('')
@@ -96,6 +153,23 @@ function App() {
     }
 
     void loadDevices()
+    return () => controller.abort()
+  }, [refreshKey])
+
+  useEffect(() => {
+    const controller = new AbortController()
+
+    async function loadAnalytics() {
+      setAnalyticsState({ kind: 'loading' })
+      try {
+        const analytics = await fetchDeviceAnalytics(controller.signal)
+        if (!controller.signal.aborted) setAnalyticsState({ kind: 'ready', analytics })
+      } catch {
+        if (!controller.signal.aborted) setAnalyticsState({ kind: 'error' })
+      }
+    }
+
+    void loadAnalytics()
     return () => controller.abort()
   }, [refreshKey])
 
@@ -192,6 +266,101 @@ function App() {
             <strong>{count(offlineCount)}</strong>
             <span className="metric-caption"><span className="status-dot offline" /> Offline</span>
           </article>
+        </section>
+
+        <section className="analytics-grid" aria-label="Device and alert analytics">
+          <section className="analytics-section" aria-labelledby="device-analytics-title">
+            <div className="analytics-heading">
+              <div>
+                <p className="eyebrow section-eyebrow">INVENTORY BREAKDOWN</p>
+                <h3 id="device-analytics-title">Device analytics</h3>
+              </div>
+              {analyticsState.kind === 'ready' && <span className="record-count">{analyticsState.analytics.device_totals.total_devices} devices</span>}
+            </div>
+            {analyticsState.kind === 'loading' && <div className="analytics-state" role="status">Loading device analytics...</div>}
+            {analyticsState.kind === 'error' && (
+              <div className="analytics-state analytics-error" role="alert">
+                <span>Device analytics are unavailable.</span>
+                <button type="button" className="retry-button" onClick={() => setRefreshKey((key) => key + 1)}>Retry</button>
+              </div>
+            )}
+            {analyticsState.kind === 'ready' && (
+              <>
+                <div className="analytics-legend" aria-label="Chart legend">
+                  <span><i className="legend-online" /> Online</span>
+                  <span><i className="legend-offline" /> Offline</span>
+                </div>
+                <div className="device-chart">
+                  {analyticsState.analytics.device_type_counts.map((row) => {
+                    const maxCount = Math.max(1, ...analyticsState.analytics.device_type_counts.map((item) => item.total))
+                    const onlineWidth = `${(row.online / maxCount) * 100}%`
+                    const offlineWidth = `${(row.offline / maxCount) * 100}%`
+                    return (
+                      <div className="device-chart-row" key={row.device_type}>
+                        <span className="chart-type">{row.device_type}</span>
+                        <div className="chart-track" role="img" aria-label={`${row.device_type}: ${row.online} online, ${row.offline} offline`}>
+                          <span className="chart-online" style={{ width: onlineWidth }} />
+                          <span className="chart-offline" style={{ width: offlineWidth }} />
+                        </div>
+                        <span className="chart-total">{row.total}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              </>
+            )}
+          </section>
+
+          <section className="analytics-section" aria-labelledby="alert-analytics-title">
+            <div className="analytics-heading">
+              <div>
+                <p className="eyebrow section-eyebrow">EVENT ACTIVITY</p>
+                <h3 id="alert-analytics-title">Alert analytics</h3>
+              </div>
+            </div>
+            {analyticsState.kind === 'loading' && <div className="analytics-state" role="status">Loading alert analytics...</div>}
+            {analyticsState.kind === 'error' && <div className="analytics-state" role="status">Alert analytics are unavailable.</div>}
+            {analyticsState.kind === 'ready' && (
+              <>
+                <div className="alert-totals">
+                  <div><span>Total alerts</span><strong>{analyticsState.analytics.alert_totals.total_alerts}</strong></div>
+                  <div><span>Repeated-alert devices</span><strong>{analyticsState.analytics.alert_totals.repeated_device_count}</strong></div>
+                </div>
+                <div className="alert-detail-grid">
+                  <div className="alert-detail">
+                    <h4>Repeated alerts</h4>
+                    {analyticsState.analytics.repeated_alert_devices.length === 0
+                      ? <p className="analytics-empty">No devices have repeated alerts.</p>
+                      : (
+                        <div className="repeat-list">
+                          {analyticsState.analytics.repeated_alert_devices.map((device) => (
+                            <div className="repeat-row" key={device.device_id}>
+                              <span><strong>{device.device_name}</strong><small>{device.device_id}</small></span>
+                              <b>{device.alert_count}</b>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                  </div>
+                  <div className="alert-detail">
+                    <h4>Latest alerts</h4>
+                    {analyticsState.analytics.latest_alerts.length === 0
+                      ? <p className="analytics-empty">No alerts recorded.</p>
+                      : (
+                        <div className="latest-list">
+                          {analyticsState.analytics.latest_alerts.map((alert) => (
+                            <article className="latest-alert" key={alert.id}>
+                              <div><strong>{alert.device_name}</strong><time dateTime={alert.timestamp}>{new Date(alert.timestamp).toLocaleString()}</time></div>
+                              <p>{alert.message}</p>
+                            </article>
+                          ))}
+                        </div>
+                      )}
+                  </div>
+                </div>
+              </>
+            )}
+          </section>
         </section>
 
         <section className="inventory-section" aria-labelledby="inventory-title">

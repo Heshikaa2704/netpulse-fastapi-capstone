@@ -5,7 +5,8 @@ from fastapi import APIRouter, Depends, Query, status
 
 from app.db.database import SessionDependency
 from app.logging_config import safe_device_id
-from app.models import AlertResponse, DeviceCreate, DeviceResponse, DeviceStatus, DeviceSummary, DeviceType, ProbeResponse, StatusUpdate
+from app.models import AlertResponse, DeviceAnalyticsResponse, DeviceCreate, DeviceResponse, DeviceStatus, DeviceSummary, DeviceType, ProbeResponse, StatusUpdate
+from app.repositories.analytics_repository import AnalyticsRepository
 from app.repositories.sqlalchemy_device_repository import SQLAlchemyDeviceRepository
 from app.services.device_service import DeviceService
 from app.services.probe import simulate_device_probe
@@ -53,6 +54,11 @@ def list_devices(
 @router.get("/devices/summary", response_model=DeviceSummary)
 def get_device_summary(service: Service) -> DeviceSummary:
     return service.get_device_summary()
+
+
+@router.get("/analytics/devices", response_model=DeviceAnalyticsResponse)
+def get_device_analytics(session: SessionDependency) -> DeviceAnalyticsResponse:
+    return AnalyticsRepository(session).get_device_analytics()
 
 
 @router.get(

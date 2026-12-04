@@ -179,6 +179,7 @@ def test_health_and_documented_endpoints(client):
         ("POST", "/devices"),
         ("GET", "/devices"),
         ("GET", "/devices/summary"),
+        ("GET", "/analytics/devices"),
         ("GET", "/devices/{device_id}"),
         ("PATCH", "/devices/{device_id}/status"),
         ("GET", "/devices/{device_id}/probe"),
