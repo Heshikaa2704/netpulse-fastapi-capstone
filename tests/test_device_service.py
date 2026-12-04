@@ -31,6 +31,46 @@ def test_register_device(service, device):
     assert service.list() == [registered]
 
 
+def test_summary_for_empty_repository(service):
+    assert service.get_device_summary().model_dump() == {
+        "total_devices": 0,
+        "online_count": 0,
+        "offline_count": 0,
+        "device_types": [],
+    }
+
+
+def test_summary_counts_statuses_and_sorts_unique_types(service, device):
+    service.register(DeviceCreate(
+        device_id="SWT-101",
+        name="Branch Switch",
+        device_type="switch",
+        ip_address="192.168.10.2",
+    ))
+    service.register(DeviceCreate(
+        device_id="SRV-101",
+        name="Branch Server",
+        device_type="server",
+        ip_address="192.168.10.4",
+    ))
+    service.register(device)
+    service.register(DeviceCreate(
+        device_id="RTR-102",
+        name="Backup Router",
+        device_type="router",
+        ip_address="192.168.10.3",
+        status="offline",
+    ))
+
+    summary = service.get_device_summary()
+    assert summary.model_dump() == {
+        "total_devices": 4,
+        "online_count": 3,
+        "offline_count": 1,
+        "device_types": ["router", "server", "switch"],
+    }
+
+
 def test_register_duplicate_id_raises(service, device):
     service.register(device)
     with pytest.raises(DeviceAlreadyExistsError):

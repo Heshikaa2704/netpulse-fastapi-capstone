@@ -1,4 +1,6 @@
+import asyncio
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +10,7 @@ from app.models import AlertResponse, DeviceCreate, StatusUpdate
 from app.repositories.device_repository import InMemoryDeviceRepository
 from app.routes.devices import get_device_service
 from app.services.device_service import DeviceAlreadyExistsError, DeviceNotFoundError, DeviceService
+from app.services.probe import simulate_device_probe
 
 
 @pytest.fixture
@@ -37,8 +40,10 @@ def test_health_and_documented_endpoints(client):
         ("GET", "/health"),
         ("POST", "/devices"),
         ("GET", "/devices"),
+        ("GET", "/devices/summary"),
         ("GET", "/devices/{device_id}"),
         ("PATCH", "/devices/{device_id}/status"),
+        ("GET", "/devices/{device_id}/probe"),
         ("GET", "/alerts"),
     }
 
@@ -54,6 +59,22 @@ def test_openapi_examples_and_error_responses(client):
     assert {"201", "409"} <= paths["/devices"]["post"]["responses"].keys()
     assert {"200", "404"} <= paths["/devices/{device_id}"]["get"]["responses"].keys()
     assert {"200", "404"} <= paths["/devices/{device_id}/status"]["patch"]["responses"].keys()
+    assert {"200", "404"} <= paths["/devices/{device_id}/probe"]["get"]["responses"].keys()
+
+
+def test_device_summary_route_precedes_dynamic_device_route(client):
+    client.post("/devices", json={"device_id": "RTR-1", "name": "Router", "device_type": "router", "ip_address": "192.0.2.1"})
+    client.post("/devices", json={"device_id": "SWT-1", "name": "Switch", "device_type": "switch", "ip_address": "192.0.2.2", "status": "offline"})
+
+    summary = client.get("/devices/summary")
+    assert summary.status_code == 200
+    assert summary.json() == {
+        "total_devices": 2,
+        "online_count": 1,
+        "offline_count": 1,
+        "device_types": ["router", "switch"],
+    }
+    assert client.get("/devices/RTR-1").status_code == 200
 
 
 def test_offline_transition_calls_alert_hook(client, monkeypatch):
@@ -101,8 +122,12 @@ def test_offline_transition_records_alert(client):
 
 
 def test_missing_device_and_invalid_input(client):
-    assert client.get("/devices/RTR-404").status_code == 404
-    assert client.patch("/devices/RTR-404/status", json={"status": "offline"}).status_code == 404
+    response = client.get("/devices/RTR-404")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Device RTR-404 not found"}
+    response = client.patch("/devices/RTR-404/status", json={"status": "offline"})
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Device RTR-404 not found"}
     assert client.post("/devices", json={"device_id": "PRN-1", "name": "Bad", "device_type": "printer", "ip_address": "192.0.2.4"}).status_code == 422
     client.post("/devices", json={"device_id": "RTR-1", "name": "Router", "device_type": "router", "ip_address": "192.0.2.1"})
     assert client.patch("/devices/RTR-1/status", json={"status": "unknown"}).status_code == 422
@@ -167,4 +192,31 @@ def test_service_duplicate_and_missing_devices():
 def test_duplicate_device_returns_conflict(client):
     device = {"device_id": "RTR-1", "name": "Router", "device_type": "router", "ip_address": "192.0.2.1"}
     assert client.post("/devices", json=device).status_code == 201
-    assert client.post("/devices", json=device).status_code == 409
+    response = client.post("/devices", json=device)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Device RTR-1 already exists"}
+
+
+def test_simulated_probe_waits_asynchronously(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr("app.services.probe.asyncio.sleep", sleep)
+    result = asyncio.run(simulate_device_probe("RTR-1"))
+    sleep.assert_awaited_once_with(0.2)
+    assert result == {"device_id": "RTR-1", "reachable": True, "simulated": True}
+
+
+def test_probe_preserves_device_and_alerts(client):
+    device = {"device_id": "RTR-1", "name": "Router", "device_type": "router", "ip_address": "192.0.2.1", "status": "offline"}
+    assert client.post("/devices", json=device).status_code == 201
+    response = client.get("/devices/RTR-1/probe")
+    assert response.status_code == 200
+    assert response.json() == {"device_id": "RTR-1", "reachable": True, "simulated": True}
+    assert client.get("/devices/RTR-1").json() == device
+    assert client.get("/alerts").json() == []
+
+
+def test_probe_missing_device_returns_not_found(client):
+    response = client.get("/devices/RTR-404/probe")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Device RTR-404 not found"}
+    assert client.get("/alerts").json() == []
