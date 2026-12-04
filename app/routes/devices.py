@@ -2,19 +2,18 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, status
 
+from app.db.database import SessionDependency
 from app.models import AlertResponse, DeviceCreate, DeviceResponse, DeviceSummary, ProbeResponse, StatusUpdate
-from app.repositories.device_repository import InMemoryDeviceRepository
+from app.repositories.sqlalchemy_device_repository import SQLAlchemyDeviceRepository
 from app.services.device_service import DeviceService
 from app.services.probe import simulate_device_probe
 
 
 router = APIRouter()
-_repository = InMemoryDeviceRepository()
-_service = DeviceService(_repository)
 
 
-def get_device_service() -> DeviceService:
-    return _service
+def get_device_service(session: SessionDependency) -> DeviceService:
+    return DeviceService(SQLAlchemyDeviceRepository(session))
 
 
 Service = Annotated[DeviceService, Depends(get_device_service)]

@@ -1,0 +1,4 @@
+/netpulse.db
+/netpulse.db-*
+/.venv/
+__pycache__/

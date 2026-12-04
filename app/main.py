@@ -1,11 +1,21 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
+from app.db import models as db_models
+from app.db.database import engine
 from app.routes.devices import router
 from app.services.device_service import DeviceAlreadyExistsError, DeviceNotFoundError
 
 
-app = FastAPI(title="NetPulse")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+	db_models.Base.metadata.create_all(bind=engine)
+	yield
+
+
+app = FastAPI(title="NetPulse", lifespan=lifespan)
 
 
 @app.exception_handler(DeviceAlreadyExistsError)

@@ -1,8 +1,8 @@
 # NetPulse
 
-A small FastAPI network-monitoring exercise. Devices and alerts are stored in memory and are lost when the process restarts. It does not probe devices or use a database.
+A small FastAPI network-monitoring exercise. Devices and alerts are stored in a local SQLite database. It does not probe real devices.
 
-Restarting Uvicorn clears all devices and alerts; each new server process starts with empty in-memory storage.
+`netpulse.db` is created at startup and excluded from Git. Devices and alerts persist across server restarts.
 
 ## Run
 
@@ -24,6 +24,12 @@ Compare sequential and concurrent simulated waits from the project root:
 python -m examples.async_probe_demo
 ```
 
+Run the CRUD demonstration using a separate temporary database:
+
+```bash
+python -m examples.sqlite_crud_demo
+```
+
 ## Verify an alert in Swagger
 
 In `/docs`, use **Try it out** to call `POST /devices` with a unique ID:
@@ -38,11 +44,13 @@ Call `PATCH /devices/{device_id}/status` twice with `device_id` set to `RTR-101`
 {"status": "offline"}
 ```
 
-Call `GET /alerts`: one alert for device `RTR-101` is recorded, with a UTC timestamp. Use a fresh ID or restart the application if device `RTR-101` already exists; restarting clears in-memory data.
+Call `GET /alerts`: one alert for device `RTR-101` is recorded, with a UTC timestamp. Use a fresh ID if device `RTR-101` already exists; restarting does not clear stored data.
 
 ## Architecture
 
-NetPulse is a modular monolith: one FastAPI application is started and deployed as a single process, with route, service, repository, and event responsibilities separated into modules rather than independently deployed services. Routes translate HTTP requests and errors, the service applies device rules, the repository owns storage, and the event hook records offline alerts through the repository. A future database repository can implement the same Protocol and be supplied through the application wiring without changing the service's business rules.
+NetPulse is a modular monolith: one FastAPI application is started and deployed as a single process, with route, service, repository, and event responsibilities separated into modules rather than independently deployed services. Routes translate HTTP requests and errors, the service applies device rules, the repository owns storage, and the event hook records offline alerts through the repository. Each request receives one SQLite session; status changes and their alerts commit together, or roll back together on failure.
+
+Uvicorn is the ASGI server and FastAPI is the ASGI application. ASGI supports async endpoints such as the simulated probe, unlike the older synchronous WSGI interface. In this small lab, the async probe performs a synchronous SQLAlchemy lookup on the event loop before its simulated wait; a slow database could block other async work. A production design should offload that lookup or use an async database driver.
 
 ## Test
 
