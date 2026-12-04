@@ -6,12 +6,16 @@ import {
   CircleOff,
   Database,
   Network,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Router,
+  Search,
   Server,
 } from 'lucide-react'
+import AddDeviceForm from './AddDeviceForm'
+import type { DeviceType } from './AddDeviceForm'
 
-type DeviceType = 'router' | 'switch' | 'server'
 type DeviceStatus = 'online' | 'offline'
 
 type Device = {
@@ -27,6 +31,12 @@ type InventoryState =
   | { kind: 'error' }
   | { kind: 'ready'; devices: Device[]; updatedAt: Date }
 
+type FilteredInventory = {
+  query: string
+  refreshKey: number
+  state: InventoryState
+}
+
 function isDevice(value: unknown): value is Device {
   if (typeof value !== 'object' || value === null) return false
   const device = value as Record<string, unknown>
@@ -39,6 +49,16 @@ function isDevice(value: unknown): value is Device {
   )
 }
 
+async function fetchDevices(signal: AbortSignal, query = ''): Promise<Device[]> {
+  const response = await fetch(query ? `/devices?${query}` : '/devices', { signal })
+  if (!response.ok) throw new Error('Unable to load devices')
+  const data: unknown = await response.json()
+  if (!Array.isArray(data) || !data.every(isDevice)) {
+    throw new Error('Invalid device response')
+  }
+  return data
+}
+
 function DeviceIcon({ type }: { type: DeviceType }) {
   if (type === 'router') return <Router size={16} aria-hidden="true" />
   if (type === 'switch') return <Network size={16} aria-hidden="true" />
@@ -48,6 +68,19 @@ function DeviceIcon({ type }: { type: DeviceType }) {
 function App() {
   const [inventory, setInventory] = useState<InventoryState>({ kind: 'loading' })
   const [refreshKey, setRefreshKey] = useState(0)
+  const [showAddDevice, setShowAddDevice] = useState(false)
+  const [successMessage, setSuccessMessage] = useState('')
+  const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState<DeviceStatus | ''>('')
+  const [typeFilter, setTypeFilter] = useState<DeviceType | ''>('')
+  const [filteredInventory, setFilteredInventory] = useState<FilteredInventory | null>(null)
+
+  const params = new URLSearchParams()
+  if (search.trim()) params.set('search', search.trim())
+  if (statusFilter) params.set('status', statusFilter)
+  if (typeFilter) params.set('device_type', typeFilter)
+  const filterQuery = params.toString()
+  const hasFilterInput = search !== '' || statusFilter !== '' || typeFilter !== ''
 
   useEffect(() => {
     const controller = new AbortController()
@@ -55,13 +88,8 @@ function App() {
     async function loadDevices() {
       setInventory({ kind: 'loading' })
       try {
-        const response = await fetch('/devices', { signal: controller.signal })
-        if (!response.ok) throw new Error('Unable to load devices')
-        const data: unknown = await response.json()
-        if (!Array.isArray(data) || !data.every(isDevice)) {
-          throw new Error('Invalid device response')
-        }
-        setInventory({ kind: 'ready', devices: data, updatedAt: new Date() })
+        const devices = await fetchDevices(controller.signal)
+        if (!controller.signal.aborted) setInventory({ kind: 'ready', devices, updatedAt: new Date() })
       } catch {
         if (!controller.signal.aborted) setInventory({ kind: 'error' })
       }
@@ -71,7 +99,33 @@ function App() {
     return () => controller.abort()
   }, [refreshKey])
 
+  useEffect(() => {
+    if (!filterQuery) return
+    const controller = new AbortController()
+
+    async function loadFilteredDevices() {
+      setFilteredInventory({ query: filterQuery, refreshKey, state: { kind: 'loading' } })
+      try {
+        const devices = await fetchDevices(controller.signal, filterQuery)
+        if (!controller.signal.aborted) {
+          setFilteredInventory({ query: filterQuery, refreshKey, state: { kind: 'ready', devices, updatedAt: new Date() } })
+        }
+      } catch {
+        if (!controller.signal.aborted) setFilteredInventory({ query: filterQuery, refreshKey, state: { kind: 'error' } })
+      }
+    }
+
+    void loadFilteredDevices()
+    return () => controller.abort()
+  }, [filterQuery, refreshKey])
+
   const devices = inventory.kind === 'ready' ? inventory.devices : []
+  const visibleInventory: InventoryState = filterQuery
+    ? filteredInventory?.query === filterQuery && filteredInventory.refreshKey === refreshKey
+      ? filteredInventory.state
+      : { kind: 'loading' }
+    : inventory
+  const visibleDevices = visibleInventory.kind === 'ready' ? visibleInventory.devices : []
   const onlineCount = devices.filter((device) => device.status === 'online').length
   const offlineCount = devices.filter((device) => device.status === 'offline').length
   const count = (value: number) => (inventory.kind === 'ready' ? value : '--')
@@ -114,8 +168,13 @@ function App() {
             >
               <RefreshCw size={17} aria-hidden="true" />
             </button>
+            <button type="button" className="primary-button" onClick={() => { setSuccessMessage(''); setShowAddDevice(true) }}>
+              <Plus size={16} aria-hidden="true" /> Add device
+            </button>
           </div>
         </div>
+
+        {successMessage && <div className="success-message" role="status"><CheckCircle2 size={17} aria-hidden="true" /><span>{successMessage}</span></div>}
 
         <section className="metrics" aria-label="Inventory summary">
           <article className="metric metric-total">
@@ -141,28 +200,50 @@ function App() {
               <p className="eyebrow section-eyebrow">DEVICE DIRECTORY</p>
               <h3 id="inventory-title">All devices</h3>
             </div>
-            <span className="record-count">{inventory.kind === 'ready' ? `${devices.length} ${devices.length === 1 ? 'record' : 'records'}` : '--'}</span>
+            <span className="record-count" aria-live="polite">{visibleInventory.kind === 'ready' ? `${visibleDevices.length} ${visibleDevices.length === 1 ? 'record' : 'records'}` : '--'}</span>
           </div>
 
-          {inventory.kind === 'loading' && (
+          <div className="filter-bar" role="search" aria-label="Device filters">
+            <div className="filter-field filter-search">
+              <label htmlFor="device-search">Search</label>
+              <div className="search-input"><Search size={16} aria-hidden="true" /><input id="device-search" type="search" placeholder="Name, ID or IP address" value={search} onChange={(event) => setSearch(event.target.value)} /></div>
+            </div>
+            <div className="filter-field">
+              <label htmlFor="status-filter">Status</label>
+              <select id="status-filter" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as DeviceStatus | '')}>
+                <option value="">All statuses</option><option value="online">Online</option><option value="offline">Offline</option>
+              </select>
+            </div>
+            <div className="filter-field">
+              <label htmlFor="type-filter">Device type</label>
+              <select id="type-filter" value={typeFilter} onChange={(event) => setTypeFilter(event.target.value as DeviceType | '')}>
+                <option value="">All types</option><option value="router">Router</option><option value="switch">Switch</option><option value="server">Server</option>
+              </select>
+            </div>
+            <button type="button" className="clear-filters" disabled={!hasFilterInput} onClick={() => { setSearch(''); setStatusFilter(''); setTypeFilter('') }}>
+              <RotateCcw size={14} aria-hidden="true" /> Clear filters
+            </button>
+          </div>
+
+          {visibleInventory.kind === 'loading' && (
             <div className="state-panel" role="status"><RefreshCw className="loading-icon" size={19} aria-hidden="true" /><span>Loading devices...</span></div>
           )}
-          {inventory.kind === 'error' && (
+          {visibleInventory.kind === 'error' && (
             <div className="state-panel state-error" role="alert">
               <AlertCircle size={20} aria-hidden="true" />
               <div><strong>Unable to load devices</strong><p>Check that the NetPulse API is available, then try again.</p></div>
               <button type="button" className="retry-button" onClick={() => setRefreshKey((key) => key + 1)}>Try again</button>
             </div>
           )}
-          {inventory.kind === 'ready' && devices.length === 0 && (
-            <div className="state-panel empty-state" role="status"><Database size={20} aria-hidden="true" /><span>No devices found</span></div>
+          {visibleInventory.kind === 'ready' && visibleDevices.length === 0 && (
+            <div className="state-panel empty-state" role="status"><Database size={20} aria-hidden="true" /><span>{filterQuery ? 'No devices match your filters.' : 'No devices found'}</span></div>
           )}
-          {inventory.kind === 'ready' && devices.length > 0 && (
+          {visibleInventory.kind === 'ready' && visibleDevices.length > 0 && (
             <div className="table-scroll" role="region" aria-label="Device inventory table" tabIndex={0}>
               <table>
                 <thead><tr><th scope="col">Device ID</th><th scope="col">Name</th><th scope="col">Type</th><th scope="col">IP address</th><th scope="col">Status</th></tr></thead>
                 <tbody>
-                  {devices.map((device) => (
+                  {visibleDevices.map((device) => (
                     <tr key={device.device_id}>
                       <td className="device-id">{device.device_id}</td>
                       <td className="device-name">{device.name}</td>
@@ -178,6 +259,16 @@ function App() {
         </section>
         <footer className="workspace-footer"><span>NETPULSE <span className="footer-separator">/</span> DEVICE INVENTORY</span><span>OPERATIONS WORKSPACE</span></footer>
       </main>
+      {showAddDevice && (
+        <AddDeviceForm
+          onClose={() => setShowAddDevice(false)}
+          onCreated={(name) => {
+            setShowAddDevice(false)
+            setSuccessMessage(`${name} was added.`)
+            setRefreshKey((key) => key + 1)
+          }}
+        />
+      )}
     </div>
   )
 }
