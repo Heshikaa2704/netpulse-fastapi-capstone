@@ -1,11 +1,17 @@
 import asyncio
+import json
+import logging
+import re
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
+from starlette.responses import Response
+from structlog.contextvars import bind_contextvars, clear_contextvars, get_contextvars
 
-from app.main import app
+from app.main import app, request_id_middleware
 from app.models import AlertResponse, DeviceCreate, StatusUpdate
 from app.repositories.device_repository import InMemoryDeviceRepository
 from app.routes.devices import get_device_service
@@ -30,6 +36,113 @@ def test_register_and_list_devices(client):
     assert device == {"device_id": "RTR-1", "name": "Core router", "device_type": "router", "ip_address": "192.0.2.1", "status": "online"}
     assert client.get("/devices").json() == [device]
     assert client.get("/devices/RTR-1").json() == device
+
+
+def test_device_logging_preserves_api_responses(client, caplog, monkeypatch):
+    app_logger = logging.getLogger("netpulse")
+    app_logger.addHandler(caplog.handler)
+    try:
+        caplog.set_level(logging.INFO, logger=app_logger.name)
+        response = client.post("/devices", json={"device_id": "RTR-1", "name": "Router", "device_type": "router", "ip_address": "192.0.2.1"})
+        missing = client.get("/devices/RTR-404")
+    finally:
+        app_logger.removeHandler(caplog.handler)
+    assert response.status_code == 201
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": "Device RTR-404 not found"}
+    assert [(event["event"], event.get("device_id")) for event in map(json.loads, (record.getMessage() for record in caplog.records))] == [
+        ("device_registration_requested", "RTR-1"),
+        ("device_registered", "RTR-1"),
+        ("request_completed", None),
+        ("device_not_found", "RTR-404"),
+        ("request_completed", None),
+    ]
+
+
+def test_request_ids_are_returned_and_bound_to_json_logs(client, caplog, monkeypatch):
+    app_logger = logging.getLogger("netpulse")
+    app_logger.addHandler(caplog.handler)
+    try:
+        caplog.set_level(logging.INFO, logger=app_logger.name)
+        first = client.get("/devices/RTR-404", headers={"X-Request-ID": "lab-trace-201"})
+        second = client.get("/devices/RTR-405", headers={"X-Request-ID": "lab_trace_202"})
+    finally:
+        app_logger.removeHandler(caplog.handler)
+    assert first.status_code == second.status_code == 404
+    assert first.headers["X-Request-ID"] == "lab-trace-201"
+    assert second.headers["X-Request-ID"] == "lab_trace_202"
+    events = [event for event in map(json.loads, (record.getMessage() for record in caplog.records)) if event["event"] == "device_not_found"]
+    assert [event["request_id"] for event in events] == ["lab-trace-201", "lab_trace_202"]
+    assert [event["device_id"] for event in events] == ["RTR-404", "RTR-405"]
+
+
+@pytest.mark.parametrize("provided_id", ["", "contains spaces", "x" * 65, "token=secret"])
+def test_invalid_or_missing_request_id_is_replaced(client, provided_id):
+    headers = {"X-Request-ID": provided_id} if provided_id else {}
+    response = client.get("/health", headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    assert re.fullmatch(r"[0-9a-f]{32}", response.headers["X-Request-ID"])
+
+
+def test_invalid_request_id_is_not_logged(client, caplog, monkeypatch):
+    app_logger = logging.getLogger("netpulse")
+    app_logger.addHandler(caplog.handler)
+    try:
+        caplog.set_level(logging.INFO, logger=app_logger.name)
+        response = client.get("/devices/RTR-404", headers={"X-Request-ID": "token=secret"})
+    finally:
+        app_logger.removeHandler(caplog.handler)
+    event = json.loads(caplog.records[0].getMessage())
+    assert response.status_code == 404
+    assert event["request_id"] == response.headers["X-Request-ID"]
+    assert re.fullmatch(r"[0-9a-f]{32}", event["request_id"])
+    assert "token=secret" not in caplog.text
+
+
+def test_validation_error_includes_request_id(client):
+    response = client.post("/devices", json={"device_id": "RTR-1"}, headers={"X-Request-ID": "validation-1"})
+    assert response.status_code == 422
+    assert response.headers["X-Request-ID"] == "validation-1"
+
+
+def test_request_context_is_isolated_and_cleared():
+    async def exercise():
+        bind_contextvars(stale="must-be-cleared")
+
+        async def call_next(request):
+            expected_id = request.headers["X-Request-ID"]
+            assert get_contextvars() == {"request_id": expected_id}
+            await asyncio.sleep(0)
+            assert get_contextvars() == {"request_id": expected_id}
+            return Response()
+
+        async def make_request(request_id):
+            request = Request({"type": "http", "method": "GET", "path": "/health", "headers": [(b"x-request-id", request_id.encode())]})
+            response = await request_id_middleware(request, call_next)
+            assert response.headers["X-Request-ID"] == request_id
+            assert get_contextvars() == {}
+
+        try:
+            await asyncio.gather(make_request("request-1"), make_request("request-2"))
+        finally:
+            clear_contextvars()
+
+    asyncio.run(exercise())
+
+
+def test_request_context_is_cleared_on_exception():
+    async def exercise():
+        async def fail(request):
+            assert get_contextvars() == {"request_id": "failure-1"}
+            raise RuntimeError("failed")
+
+        request = Request({"type": "http", "method": "GET", "path": "/health", "headers": [(b"x-request-id", b"failure-1")]})
+        with pytest.raises(RuntimeError, match="failed"):
+            await request_id_middleware(request, fail)
+        assert get_contextvars() == {}
+
+    asyncio.run(exercise())
 
 
 def test_health_and_documented_endpoints(client):

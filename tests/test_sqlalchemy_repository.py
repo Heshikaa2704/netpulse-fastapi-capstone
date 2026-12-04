@@ -1,3 +1,7 @@
+import io
+import json
+import logging
+import re
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
@@ -115,9 +119,110 @@ def test_function_scoped_session_commits_before_response(monkeypatch):
 
 
 @pytest.fixture
-def database_client():
+def database_session_override(session_factory):
+    previous_overrides = app.dependency_overrides.copy()
+
+    def override_get_session():
+        yield from database.get_session()
+
+    app.dependency_overrides[database.get_session] = override_get_session
+    try:
+        yield
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
+
+
+@pytest.fixture
+def database_client(database_session_override):
     with TestClient(app, raise_server_exceptions=False) as client:
         yield client
+
+
+@pytest.fixture
+def event_output(database_client, monkeypatch):
+    handler = next(handler for handler in logging.getLogger("netpulse").handlers if getattr(handler, "_netpulse_handler", False))
+    output = io.StringIO()
+    monkeypatch.setattr(handler, "stream", output)
+    return output
+
+
+def test_routes_use_the_overridden_session_for_each_request(database_client, monkeypatch):
+    original_override = app.dependency_overrides[database.get_session]
+    calls = []
+
+    def observed_override():
+        calls.append(True)
+        yield from original_override()
+
+    monkeypatch.setitem(app.dependency_overrides, database.get_session, observed_override)
+    assert database_client.get("/devices").status_code == 200
+    assert database_client.get("/devices/summary").status_code == 200
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("provided_id", [None, "lab-trace-201", "invalid request id", "x" * 65])
+def test_database_request_ids_and_rendered_logs(database_client, event_output, provided_id):
+    headers = {"X-Request-ID": provided_id} if provided_id is not None else {}
+    response = database_client.get("/devices/RTR-404", headers=headers)
+    assert response.status_code == 404
+    request_id = response.headers["X-Request-ID"]
+    if provided_id == "lab-trace-201":
+        assert request_id == provided_id
+    else:
+        assert re.fullmatch(r"[0-9a-f]{32}", request_id)
+    events = [json.loads(line) for line in event_output.getvalue().splitlines()]
+    assert [event["event"] for event in events] == ["device_not_found", "request_completed"]
+    assert [event["level"] for event in events] == ["warning", "info"]
+    for event in events:
+        assert event["request_id"] == request_id
+        assert datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).utcoffset() == timezone.utc.utcoffset(None)
+    if provided_id and provided_id != "lab-trace-201":
+        assert provided_id not in event_output.getvalue()
+
+
+def test_request_workflow_events_and_handled_errors(database_client, event_output):
+    device = {"device_id": "RTR-101", "name": "password=hidden", "device_type": "router", "ip_address": "192.0.2.1"}
+    assert database_client.post("/devices", json=device, headers={"X-Request-ID": "register-1"}).status_code == 201
+    assert database_client.patch("/devices/RTR-101/status", json={"status": "offline"}, headers={"X-Request-ID": "update-1"}).status_code == 200
+    assert database_client.patch("/devices/RTR-101/status", json={"status": "offline"}, headers={"X-Request-ID": "repeat-1"}).status_code == 200
+    assert database_client.get("/devices/RTR-404?token=secret-value", headers={"X-Request-ID": "missing-1"}).status_code == 404
+    assert database_client.post("/devices", json=device, headers={"X-Request-ID": "duplicate-1"}).status_code == 409
+
+    events = [json.loads(line) for line in event_output.getvalue().splitlines()]
+    grouped = {request_id: [event for event in events if event["request_id"] == request_id] for request_id in ("register-1", "update-1", "repeat-1", "missing-1", "duplicate-1")}
+    assert [event["event"] for event in grouped["register-1"]] == ["device_registration_requested", "device_registered", "request_completed"]
+    assert [event["event"] for event in grouped["update-1"]] == ["device_status_changed", "offline_alert_created", "request_completed"]
+    assert [event["event"] for event in grouped["repeat-1"]] == ["request_completed"]
+    assert [event["event"] for event in grouped["missing-1"]] == ["device_not_found", "request_completed"]
+    assert [event["event"] for event in grouped["duplicate-1"]] == ["device_registration_requested", "device_already_exists", "request_completed"]
+    for request_id, status_code in (("register-1", 201), ("update-1", 200), ("repeat-1", 200), ("missing-1", 404), ("duplicate-1", 409)):
+        completed = [event for event in grouped[request_id] if event["event"] == "request_completed"]
+        assert len(completed) == 1
+        assert completed[0]["status_code"] == status_code
+        assert completed[0]["duration_ms"] >= 0
+    assert grouped["missing-1"][0]["level"] == "warning"
+    assert grouped["missing-1"][0]["error_type"] == "DeviceNotFoundError"
+    assert grouped["missing-1"][0]["device_id"] == "RTR-404"
+    assert grouped["missing-1"][-1]["path"] == "/devices/{device_id}"
+    assert grouped["duplicate-1"][1]["level"] == "warning"
+    assert grouped["duplicate-1"][1]["error_type"] == "DeviceAlreadyExistsError"
+    assert "secret-value" not in event_output.getvalue()
+    assert "password=hidden" not in event_output.getvalue()
+
+
+def test_completion_logs_validation_and_unmatched_paths_without_queries(database_client, event_output):
+    invalid = database_client.post("/devices?token=secret-value", json={"name": "password=hidden"}, headers={"X-Request-ID": "invalid-1"})
+    missing = database_client.get("/not-a-route?token=secret-value", headers={"X-Request-ID": "unmatched-1"})
+    assert invalid.status_code == 422
+    assert missing.status_code == 404
+    events = [json.loads(line) for line in event_output.getvalue().splitlines()]
+    assert [(event["event"], event["request_id"], event["method"], event["path"], event["status_code"]) for event in events] == [
+        ("request_completed", "invalid-1", "POST", "/devices", 422),
+        ("request_completed", "unmatched-1", "GET", "/not-a-route", 404),
+    ]
+    assert "secret-value" not in event_output.getvalue()
+    assert "password=hidden" not in event_output.getvalue()
 
 
 def test_database_api_commits_and_preserves_contract(database_client, session_factory):
@@ -148,7 +253,7 @@ def test_database_api_commits_and_preserves_contract(database_client, session_fa
         assert len(service.list_alerts()) == 1
 
 
-def test_database_api_keeps_data_across_app_lifespans(session_factory):
+def test_database_api_keeps_data_across_app_lifespans(session_factory, database_session_override):
     device = {"device_id": "RTR-101", "name": "Router", "device_type": "router", "ip_address": "192.0.2.1"}
     with TestClient(app) as client:
         assert client.post("/devices", json=device).status_code == 201
@@ -158,7 +263,7 @@ def test_database_api_keeps_data_across_app_lifespans(session_factory):
         assert len(client.get("/alerts").json()) == 1
 
 
-def test_request_rolls_back_status_and_alert_together(database_client, session_factory, monkeypatch):
+def test_request_rolls_back_status_and_alert_together(database_client, session_factory, monkeypatch, event_output):
     device = {"device_id": "RTR-101", "name": "Router", "device_type": "router", "ip_address": "192.0.2.1"}
     assert database_client.post("/devices", json=device).status_code == 201
     original_create_alert = events.create_offline_alert
@@ -166,11 +271,23 @@ def test_request_rolls_back_status_and_alert_together(database_client, session_f
     def create_alert_then_fail(repository, device_id):
         original_create_alert(repository, device_id)
         repository._session.flush()
-        raise RuntimeError("Injected failure after staging status and alert")
+        raise RuntimeError("password=secret-token sqlite://user:password@host/db")
 
     monkeypatch.setattr(events, "create_offline_alert", create_alert_then_fail)
-    response = database_client.patch("/devices/RTR-101/status", json={"status": "offline"})
+    response = database_client.patch("/devices/RTR-101/status", json={"status": "offline"}, headers={"X-Request-ID": "rollback-1"})
     assert response.status_code == 500
+    assert response.headers["X-Request-ID"] == "rollback-1"
+    request_events = [event for event in map(json.loads, event_output.getvalue().splitlines()) if event["request_id"] == "rollback-1"]
+    failures = [event for event in request_events if event["event"] == "request_failed"]
+    completed = [event for event in request_events if event["event"] == "request_completed"]
+    assert len(failures) == len(completed) == 1
+    assert failures[0]["level"] == "error"
+    assert failures[0]["error_type"] == "RuntimeError"
+    assert failures[0]["stack_trace"]
+    assert completed[0]["status_code"] == 500
+    assert completed[0]["path"] == "/devices/{device_id}/status"
+    assert "secret-token" not in event_output.getvalue()
+    assert "sqlite://" not in event_output.getvalue()
     with session_factory() as session:
         service = DeviceService(SQLAlchemyDeviceRepository(session))
         assert service.get("RTR-101").status == "online"

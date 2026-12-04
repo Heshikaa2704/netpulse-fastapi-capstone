@@ -1,8 +1,10 @@
 from typing import Annotated, Literal
 
+import structlog
 from fastapi import APIRouter, Depends, status
 
 from app.db.database import SessionDependency
+from app.logging_config import safe_device_id
 from app.models import AlertResponse, DeviceCreate, DeviceResponse, DeviceSummary, ProbeResponse, StatusUpdate
 from app.repositories.sqlalchemy_device_repository import SQLAlchemyDeviceRepository
 from app.services.device_service import DeviceService
@@ -10,6 +12,7 @@ from app.services.probe import simulate_device_probe
 
 
 router = APIRouter()
+logger = structlog.get_logger("netpulse.routes.devices")
 
 
 def get_device_service(session: SessionDependency) -> DeviceService:
@@ -31,6 +34,7 @@ def health() -> dict[str, Literal["ok"]]:
     responses={409: {"description": "Device ID already exists"}},
 )
 def create_device(data: DeviceCreate, service: Service) -> DeviceResponse:
+    logger.info("device_registration_requested", device_id=safe_device_id(data.device_id))
     return service.register(data)
 
 

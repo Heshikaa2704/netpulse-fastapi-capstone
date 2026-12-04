@@ -8,7 +8,7 @@ A small FastAPI network-monitoring exercise. Devices and alerts are stored in a 
 
 ```bash
 python -m pip install -r requirements.txt
-uvicorn app.main:app --reload
+python -m uvicorn app.main:app --reload
 ```
 
 Open http://127.0.0.1:8000/docs for the interactive API documentation.
@@ -51,6 +51,30 @@ Call `GET /alerts`: one alert for device `RTR-101` is recorded, with a UTC times
 NetPulse is a modular monolith: one FastAPI application is started and deployed as a single process, with route, service, repository, and event responsibilities separated into modules rather than independently deployed services. Routes translate HTTP requests and errors, the service applies device rules, the repository owns storage, and the event hook records offline alerts through the repository. Each request receives one SQLite session; status changes and their alerts commit together, or roll back together on failure.
 
 Uvicorn is the ASGI server and FastAPI is the ASGI application. ASGI supports async endpoints such as the simulated probe, unlike the older synchronous WSGI interface. In this small lab, the async probe performs a synchronous SQLAlchemy lookup on the event loop before its simulated wait; a slow database could block other async work. A production design should offload that lookup or use an async database driver.
+
+## Request Tracing
+
+Each response includes an `X-Request-ID`, which connects the JSON events for one HTTP request. A `device_id` identifies a device across requests; it is not the same as a request ID. Client-provided request IDs must contain 1-64 letters, numbers, underscores, or hyphens; otherwise a new ID is generated.
+
+For example, after registering a fresh online `RTR-401`, send:
+
+```bash
+curl -i -X PATCH http://127.0.0.1:8000/devices/RTR-401/status \
+	-H 'Content-Type: application/json' -H 'X-Request-ID: lab-trace-401' \
+	-d '{"status":"offline"}'
+```
+
+The response contains the same request ID. Search the console for `lab-trace-401` to find `device_status_changed`, `offline_alert_created`, and `request_completed`. A workflow event looks like:
+
+```json
+{"event":"device_status_changed","level":"info","timestamp":"2026-12-04T13:37:38Z","request_id":"lab-trace-401","device_id":"RTR-401","transaction_state":"staged"}
+```
+
+INFO records describe workflow and request completion; WARNING records identify handled domain errors; ERROR records describe unexpected failures. Request completion records include `method`, route `path`, `status_code`, and `duration_ms`. Database workflow events carry `transaction_state=staged` because the request transaction has not yet committed.
+
+To avoid logging arbitrary user input, NetPulse includes only device IDs with the `RTR`, `SW`, `SWT`, or `SRV` prefix followed by a hyphen and 1-10 digits; other IDs are redacted. Request completion logs use the route template when available and omit query strings. Unexpected-error events include stack frame locations without exception messages or source lines. Uvicorn may separately print the original traceback for an unhandled exception, so do not put credentials in exception messages or URLs.
+
+Redaction masks only exact top-level sensitive field names as a last-resort safety net. Developers must still avoid logging whole request bodies, personal data, and nested sensitive structures.
 
 ## Test
 

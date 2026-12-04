@@ -1,8 +1,13 @@
+import io
+import json
+import logging
 from datetime import timezone
 
 import pytest
+import structlog
 
 from app.models import DeviceCreate
+from app.logging_config import configure_logging
 from app.repositories.device_repository import InMemoryDeviceRepository
 from app.services.device_service import DeviceAlreadyExistsError, DeviceNotFoundError, DeviceService
 
@@ -108,3 +113,85 @@ def test_repeated_offline_does_not_create_another_alert(service, device):
     service.update_status(device.device_id, "offline")
     service.update_status(device.device_id, "offline")
     assert len(service.list_alerts()) == 1
+
+
+def test_logging_configuration_is_idempotent_and_preserves_uvicorn_handlers():
+    netpulse_logger = logging.getLogger("netpulse")
+    uvicorn_logger = logging.getLogger("uvicorn")
+    original_uvicorn_handlers = list(uvicorn_logger.handlers)
+    configure_logging()
+    configured_handlers = list(netpulse_logger.handlers)
+    configure_logging()
+    assert netpulse_logger.level == logging.INFO
+    assert netpulse_logger.handlers == configured_handlers
+    assert uvicorn_logger.handlers == original_uvicorn_handlers
+
+
+def test_application_handler_emits_one_json_line_per_event(service, device, monkeypatch):
+    configure_logging()
+    handler = next(handler for handler in logging.getLogger("netpulse").handlers if getattr(handler, "_netpulse_handler", False))
+    output = io.StringIO()
+    monkeypatch.setattr(handler, "stream", output)
+    service.register(device)
+    service.update_status(device.device_id, "offline")
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [event["event"] for event in events] == ["device_registered", "device_status_changed", "offline_alert_created"]
+    assert [event["level"] for event in events] == ["info", "info", "info"]
+    assert all(event["timestamp"].endswith("Z") for event in events)
+
+
+def test_rendered_json_redacts_exact_sensitive_field_names(monkeypatch):
+    configure_logging()
+    handler = next(handler for handler in logging.getLogger("netpulse").handlers if getattr(handler, "_netpulse_handler", False))
+    output = io.StringIO()
+    monkeypatch.setattr(handler, "stream", output)
+    structlog.get_logger("netpulse.redaction_test").info(
+        "redaction_demo",
+        token="DEMO-DO-NOT-USE",
+        PASSWORD="DEMO-PASSWORD",
+        Api_Key="DEMO-KEY",
+        AUTHORIZATION="DEMO-AUTH",
+        Secret="DEMO-SECRET",
+        device_id="RTR-TEST",
+        token_count=2,
+    )
+    event = json.loads(output.getvalue())
+    assert all(event[key] == "***" for key in ("token", "PASSWORD", "Api_Key", "AUTHORIZATION", "Secret"))
+    assert event["device_id"] == "RTR-TEST"
+    assert event["token_count"] == 2
+    assert "DEMO-DO-NOT-USE" not in output.getvalue()
+
+
+def test_registration_and_missing_device_log_safe_events(service, device, caplog, monkeypatch):
+    service_logger = logging.getLogger("netpulse.device_service")
+    monkeypatch.setattr(service_logger, "propagate", False)
+    service_logger.addHandler(caplog.handler)
+    try:
+        caplog.set_level(logging.INFO, logger=service_logger.name)
+        service.register(device.model_copy(update={"name": "password=hidden"}))
+        with pytest.raises(DeviceNotFoundError):
+            service.get("RTR-404")
+    finally:
+        service_logger.removeHandler(caplog.handler)
+    events = [json.loads(record.getMessage()) for record in caplog.records]
+    assert [(event["level"], event["event"], event["device_id"]) for event in events] == [
+        ("info", "device_registered", "RTR-101"),
+    ]
+    assert all(event["timestamp"] for event in events)
+    assert "password=hidden" not in caplog.text
+
+
+def test_untrusted_device_ids_are_redacted_from_logs(service, device, caplog, monkeypatch):
+    service_logger = logging.getLogger("netpulse.device_service")
+    monkeypatch.setattr(service_logger, "propagate", False)
+    service_logger.addHandler(caplog.handler)
+    try:
+        caplog.set_level(logging.INFO, logger=service_logger.name)
+        service.register(device.model_copy(update={"device_id": "secret-token\nforged-log"}))
+        with pytest.raises(DeviceNotFoundError):
+            service.get("password=hidden")
+    finally:
+        service_logger.removeHandler(caplog.handler)
+    assert [(event["event"], event["device_id"]) for event in map(json.loads, (record.getMessage() for record in caplog.records))] == [
+        ("device_registered", "<redacted>"),
+    ]
