@@ -38,6 +38,31 @@ def test_register_and_list_devices(client):
     assert client.get("/devices/RTR-1").json() == device
 
 
+def test_device_list_filters_search_and_paginates(client):
+    devices = [
+        {"device_id": "RTR-3", "name": "Branch Router", "device_type": "router", "ip_address": "192.0.2.3", "status": "offline"},
+        {"device_id": "RTR-1", "name": "Core Router", "device_type": "router", "ip_address": "192.0.2.1", "status": "online"},
+        {"device_id": "SW-2", "name": "Branch Switch", "device_type": "switch", "ip_address": "192.0.2.2", "status": "online"},
+    ]
+    for device in devices:
+        assert client.post("/devices", json=device).status_code == 201
+
+    assert [device["device_id"] for device in client.get("/devices").json()] == ["RTR-1", "RTR-3", "SW-2"]
+    assert [device["device_id"] for device in client.get("/devices", params={"status": "offline", "device_type": "router"}).json()] == ["RTR-3"]
+    assert [device["device_id"] for device in client.get("/devices", params={"search": "bRaNcH"}).json()] == ["RTR-3", "SW-2"]
+    assert [device["device_id"] for device in client.get("/devices", params={"search": "192.0.2.1"}).json()] == ["RTR-1"]
+    response = client.get("/devices", params={"limit": 1, "offset": 1}, headers={"X-Request-ID": "list-check"})
+    assert response.status_code == 200
+    assert response.headers["X-Request-ID"] == "list-check"
+    assert [device["device_id"] for device in response.json()] == ["RTR-3"]
+    assert client.get("/devices", params={"offset": 99}).json() == []
+
+
+@pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 101}, {"offset": -1}, {"status": "unknown"}, {"device_type": "printer"}])
+def test_device_list_rejects_invalid_filters(client, params):
+    assert client.get("/devices", params=params).status_code == 422
+
+
 def test_device_logging_preserves_api_responses(client, caplog, monkeypatch):
     app_logger = logging.getLogger("netpulse")
     app_logger.addHandler(caplog.handler)

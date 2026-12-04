@@ -9,7 +9,7 @@ import structlog
 from app.models import DeviceCreate
 from app.logging_config import configure_logging
 from app.repositories.device_repository import InMemoryDeviceRepository
-from app.services.device_service import DeviceAlreadyExistsError, DeviceNotFoundError, DeviceService
+from app.services.device_service import DEFAULT_PAGE_SIZE, DeviceAlreadyExistsError, DeviceNotFoundError, DeviceService
 
 
 @pytest.fixture
@@ -34,6 +34,21 @@ def test_register_device(service, device):
     assert registered.status == "online"
     assert service.get(device.device_id) == registered
     assert service.list() == [registered]
+
+
+def test_offset_without_limit_uses_default_page_size(service):
+    for index in reversed(range(DEFAULT_PAGE_SIZE + 3)):
+        service.register(DeviceCreate(
+            device_id=f"RTR-{index:03d}",
+            name=f"Router {index}",
+            device_type="router",
+            ip_address=f"192.0.2.{index + 1}",
+        ))
+    assert len(service.list()) == DEFAULT_PAGE_SIZE + 3
+    assert [device.device_id for device in service.list(offset=1)] == [
+        f"RTR-{index:03d}" for index in range(1, DEFAULT_PAGE_SIZE + 1)
+    ]
+    assert len(service.list(offset=0)) == DEFAULT_PAGE_SIZE
 
 
 def test_summary_for_empty_repository(service):

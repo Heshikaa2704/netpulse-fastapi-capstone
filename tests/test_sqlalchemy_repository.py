@@ -1,8 +1,12 @@
 import io
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -16,6 +20,7 @@ from app.main import app
 from app.models import AlertResponse, DeviceCreate
 from app.repositories.sqlalchemy_device_repository import SQLAlchemyDeviceRepository
 from app.services.device_service import DeviceService
+from scripts.seed_devices import seed_devices
 
 
 def test_session_factory_uses_temporary_database(session_factory, tmp_path):
@@ -47,6 +52,65 @@ def test_repository_persists_devices_and_alerts_after_commit(session_factory):
         assert repository.list_devices()[0].status == "offline"
         assert str(repository.get_device(device.device_id).ip_address) == "192.0.2.1"
         assert repository.list_alerts() == [alert]
+
+
+def test_seed_exact_devices_is_idempotent_and_preserves_existing_records(session_factory):
+    existing = DeviceCreate(device_id="existing-uuid", name="Existing Device", device_type="server", ip_address="203.0.113.1", status="offline")
+    with session_factory.begin() as session:
+        SQLAlchemyDeviceRepository(session).add_device(existing)
+        assert seed_devices(session) == (15, 0)
+    with session_factory.begin() as session:
+        assert seed_devices(session) == (0, 15)
+    with session_factory() as session:
+        repository = SQLAlchemyDeviceRepository(session)
+        devices = repository.list_devices()
+        assert len(devices) == 16
+        assert repository.get_device(existing.device_id).model_dump(exclude={"device_id"}) == existing.model_dump(exclude={"device_id"})
+        assert repository.list_alerts() == []
+        actual = {(device.name, device.device_type, str(device.ip_address), device.status) for device in devices if device.device_id != existing.device_id}
+        assert actual == {
+            ("Cisco-Core-Router-01", "router", "192.168.60.11", "online"),
+            ("Branch-Router-02", "router", "192.168.60.12", "offline"),
+            ("Office-Router-03", "router", "192.168.60.13", "online"),
+            ("Edge-Router-04", "router", "192.168.60.14", "online"),
+            ("Lab-Router-05", "router", "192.168.60.15", "offline"),
+            ("Cisco-Edge-Switch-01", "switch", "10.20.60.21", "online"),
+            ("Floor-Switch-02", "switch", "10.20.60.22", "online"),
+            ("Branch-Switch-03", "switch", "10.20.60.23", "offline"),
+            ("Lab-Switch-04", "switch", "10.20.60.24", "online"),
+            ("Access-Switch-05", "switch", "10.20.60.25", "online"),
+            ("App-Server-01", "server", "172.16.60.31", "online"),
+            ("Database-Server-02", "server", "172.16.60.32", "online"),
+            ("Backup-Server-03", "server", "172.16.60.33", "offline"),
+            ("File-Server-04", "server", "172.16.60.34", "online"),
+            ("Monitoring-Server-05", "server", "172.16.60.35", "online"),
+        }
+
+
+def test_seed_skips_existing_name_or_ip_without_overwriting(session_factory):
+    name_match = DeviceCreate(device_id="existing-name", name="Cisco-Core-Router-01", device_type="server", ip_address="203.0.113.2", status="offline")
+    ip_match = DeviceCreate(device_id="existing-ip", name="Existing Switch", device_type="server", ip_address="10.20.60.21", status="offline")
+    with session_factory.begin() as session:
+        repository = SQLAlchemyDeviceRepository(session)
+        repository.add_device(name_match)
+        repository.add_device(ip_match)
+        assert seed_devices(session) == (13, 2)
+    with session_factory() as session:
+        repository = SQLAlchemyDeviceRepository(session)
+        assert repository.get_device(name_match.device_id).model_dump(exclude={"device_id"}) == name_match.model_dump(exclude={"device_id"})
+        assert repository.get_device(ip_match.device_id).model_dump(exclude={"device_id"}) == ip_match.model_dump(exclude={"device_id"})
+        assert len(repository.list_devices()) == 15
+        assert repository.list_alerts() == []
+
+
+def test_seed_script_runs_directly_and_is_idempotent(tmp_path):
+    script = Path(__file__).resolve().parent.parent / "scripts" / "seed_devices.py"
+    environment = os.environ.copy()
+    environment.pop("PYTHONPATH", None)
+    first = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=environment, capture_output=True, text=True, check=True)
+    second = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=environment, capture_output=True, text=True, check=True)
+    assert first.stdout.strip() == "Inserted: 15, skipped: 0"
+    assert second.stdout.strip() == "Inserted: 0, skipped: 15"
 
 
 def test_service_status_and_alert_roll_back_together(session_factory):
@@ -145,6 +209,27 @@ def event_output(database_client, monkeypatch):
     output = io.StringIO()
     monkeypatch.setattr(handler, "stream", output)
     return output
+
+
+def test_database_device_list_filters_and_pages(database_client, session_factory):
+    with session_factory.begin() as session:
+        assert seed_devices(session) == (15, 0)
+    response = database_client.get("/devices", headers={"X-Request-ID": "filter-check"})
+    assert response.status_code == 200
+    assert response.headers["X-Request-ID"] == "filter-check"
+    all_devices = response.json()
+    assert len(all_devices) == 15
+    assert [device["device_id"] for device in all_devices] == sorted(device["device_id"] for device in all_devices)
+    offline = database_client.get("/devices", params={"status": "offline"}).json()
+    assert len(offline) == 4
+    assert all(device["status"] == "offline" for device in offline)
+    routers = database_client.get("/devices", params={"device_type": "router", "search": "bRaNcH"}).json()
+    assert [device["name"] for device in routers] == ["Branch-Router-02"]
+    page = database_client.get("/devices", params={"limit": 5, "offset": 2}).json()
+    assert page == all_devices[2:7]
+    assert database_client.get("/devices", params={"offset": 3}).json() == all_devices[3:]
+    for params in ({"limit": 0}, {"limit": 101}, {"offset": -1}):
+        assert database_client.get("/devices", params=params).status_code == 422
 
 
 def test_routes_use_the_overridden_session_for_each_request(database_client, monkeypatch):

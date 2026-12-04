@@ -16,6 +16,18 @@ FastAPI generates `/openapi.json` from the registered routes, their response met
 
 Register devices with `POST /devices`, providing a unique string `device_id`, `name`, `device_type` (router, switch, or server), and an IPv4 `ip_address`. Status defaults to online. View devices with `GET /devices` or `GET /devices/{device_id}`, get fleet counts and sorted unique device types with `GET /devices/summary`, and update status with `PATCH /devices/{device_id}/status`. `GET /alerts` lists alerts for online-to-offline transitions.
 
+`GET /devices` accepts optional `status`, `device_type`, `search`, `limit` (1-100), and `offset` (0 or greater). Search matches device IDs, names, and IP addresses case-insensitively. Results are sorted by device ID before pagination. With no `limit` or `offset`, all matches are returned; an `offset` without a `limit` uses a page size of 20.
+
+To add the 15 demo devices without overwriting existing names or IP addresses, run from the project root:
+
+```bash
+python -m scripts.seed_devices
+```
+
+Alternatively, run `python scripts/seed_devices.py` from the project root.
+
+The script reports inserted and skipped counts and is safe to repeat. It creates UUID-style IDs for new demo records and does not change existing IDs or create offline-transition alerts for initial offline devices.
+
 `GET /devices/{device_id}/probe` simulates an asynchronous check for a registered device. It does not contact the device, modify its status, or create an alert.
 
 Compare sequential and concurrent simulated waits from the project root:
