@@ -1,11 +1,15 @@
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.db.models import AlertRow, DeviceRow
 from app.main import app
 from app.services.demo_alerts import DEMO_ALERTS, remove_capstone7_alerts, seed_capstone7_alerts
+
+
+pytestmark = pytest.mark.usefixtures("authenticated_admin")
 
 
 def _insert_device(session, device_id, name, device_type, status):

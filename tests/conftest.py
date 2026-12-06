@@ -18,3 +18,12 @@ def session_factory(tmp_path, monkeypatch):
     monkeypatch.setattr("app.main.engine", engine)
     yield factory
     engine.dispose()
+
+
+@pytest.fixture
+def authenticated_admin(monkeypatch):
+    from app.main import app
+    from app.security import get_current_user
+
+    admin = models.UserRow(username="test-admin", password_hash="unused", role="admin")
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: admin)

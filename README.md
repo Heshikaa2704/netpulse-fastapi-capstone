@@ -6,12 +6,33 @@ A small FastAPI network-monitoring exercise. Devices and alerts are stored in a 
 
 ## Run
 
+Install dependencies and create the demo accounts from the project root. The command prompts for separate passwords without echoing them; rerunning it leaves existing accounts unchanged. Use passwords of at least 12 characters.
+
 ```bash
 python -m pip install -r requirements.txt
-python -m uvicorn app.main:app --reload
+python -m scripts.seed_demo_users
 ```
 
-Open http://127.0.0.1:8000/docs for the interactive API documentation.
+Set `NETPULSE_JWT_SECRET` to a persistent, randomly generated secret of at least 32 bytes in the server environment, then start the backend and frontend. Keep the key outside Git; changing it invalidates issued tokens. For local development, this creates a key for the current shell without printing it:
+
+```bash
+export NETPULSE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+python -m uvicorn app.main:app --reload --port 8001
+```
+
+In a second terminal:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open http://127.0.0.1:5173/ to sign in as `admin` or `viewer` with the passwords entered during setup. Admins can register devices and update status; viewers have read-only access. The browser keeps the access token only in memory, so a page reload or sign-out requires signing in again. Tokens expire after 30 minutes; sign-out clears the local token but does not revoke a copied token before expiry.
+
+Keep the service local for this lab. Production use requires HTTPS, a protected persistent signing key, rate limiting, a password-change/revocation mechanism, and an appropriate secret-management and account-administration process.
+
+Open http://127.0.0.1:8001/docs for the interactive API documentation. Call `POST /auth/login` with JSON containing `username` and `password`, then use Swagger's **Authorize** control with the returned access token. `/health` and login remain public; inventory, analytics, alerts, and probe routes require a token.
 FastAPI generates `/openapi.json` from the registered routes, their response metadata, and the Pydantic model schemas; Swagger UI uses that document to display the API contract.
 
 Register devices with `POST /devices`, providing a unique string `device_id`, `name`, `device_type` (router, switch, or server), and an IPv4 `ip_address`. Status defaults to online. View devices with `GET /devices` or `GET /devices/{device_id}`, get fleet counts and sorted unique device types with `GET /devices/summary`, and update status with `PATCH /devices/{device_id}/status`. `GET /alerts` lists alerts for online-to-offline transitions.
@@ -71,8 +92,8 @@ Each response includes an `X-Request-ID`, which connects the JSON events for one
 For example, after registering a fresh online `RTR-401`, send:
 
 ```bash
-curl -i -X PATCH http://127.0.0.1:8000/devices/RTR-401/status \
-	-H 'Content-Type: application/json' -H 'X-Request-ID: lab-trace-401' \
+curl -i -X PATCH http://127.0.0.1:8001/devices/RTR-401/status \
+	-H 'Authorization: Bearer YOUR_ADMIN_TOKEN' -H 'Content-Type: application/json' -H 'X-Request-ID: lab-trace-401' \
 	-d '{"status":"offline"}'
 ```
 

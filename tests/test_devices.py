@@ -19,6 +19,9 @@ from app.services.device_service import DeviceAlreadyExistsError, DeviceNotFound
 from app.services.probe import simulate_device_probe
 
 
+pytestmark = pytest.mark.usefixtures("authenticated_admin")
+
+
 @pytest.fixture
 def client():
     repository = InMemoryDeviceRepository()
@@ -175,6 +178,8 @@ def test_health_and_documented_endpoints(client):
     paths = client.get("/openapi.json").json()["paths"]
     operations = {(method.upper(), path) for path, methods in paths.items() for method in methods}
     assert operations == {
+        ("POST", "/auth/login"),
+        ("GET", "/auth/me"),
         ("GET", "/health"),
         ("POST", "/devices"),
         ("GET", "/devices"),

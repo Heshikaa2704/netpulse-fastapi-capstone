@@ -5,12 +5,15 @@ from uuid import uuid4
 
 import structlog
 from fastapi import FastAPI, Request, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from structlog.contextvars import bind_contextvars, clear_contextvars
 
 from app.db import models as db_models
 from app.db.database import engine
 from app.logging_config import configure_logging, safe_device_id
+from app.routes.auth import router as auth_router
 from app.routes.devices import router
 from app.services.device_service import DeviceAlreadyExistsError, DeviceNotFoundError
 
@@ -31,6 +34,13 @@ logger = structlog.get_logger("netpulse.main")
 _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, error: RequestValidationError):
+	if request.url.path == "/auth/login":
+		return JSONResponse(status_code=422, content={"detail": "Invalid login request"})
+	return await request_validation_exception_handler(request, error)
+
+
 @app.middleware("http")
 async def request_id_middleware(request: Request, call_next):
 	clear_contextvars()
@@ -44,6 +54,12 @@ async def request_id_middleware(request: Request, call_next):
 		response = await call_next(request)
 		status_code = response.status_code
 		response.headers["X-Request-ID"] = request_id
+		response.headers["X-Content-Type-Options"] = "nosniff"
+		response.headers["X-Frame-Options"] = "DENY"
+		response.headers["Referrer-Policy"] = "no-referrer"
+		response.headers["Cache-Control"] = "no-store"
+		if request.url.scheme == "https":
+			response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 		return response
 	except Exception as error:
 		logger.exception("request_failed", error_type=type(error).__name__)
@@ -76,4 +92,5 @@ async def unexpected_error_handler(request: Request, error: Exception) -> PlainT
 	return PlainTextResponse("Internal Server Error", status_code=500, headers=headers)
 
 
+app.include_router(auth_router)
 app.include_router(router)

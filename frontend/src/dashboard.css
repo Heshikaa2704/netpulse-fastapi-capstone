@@ -31,6 +31,17 @@ button:focus-visible, .table-scroll:focus-visible { outline: 3px solid #479d7f; 
 .brand h1 { margin: 0; font-size: 19px; line-height: 1.1; font-weight: 700; }
 .brand-subtitle { display: block; margin-top: 5px; font: 600 9px var(--mono); color: #a6c8b7; }
 .topbar-context { color: #c3ded0; font: 500 10px var(--mono); white-space: nowrap; }
+.account-actions { display: flex; align-items: center; gap: 18px; }
+.signout-button { display: inline-flex; align-items: center; gap: 6px; padding: 8px; border: 0; background: transparent; color: #e3f2e9; font-size: 11px; cursor: pointer; }
+.signout-button:hover { color: #fff; }
+.login-shell { min-height: 100vh; background: linear-gradient(160deg, #edf2ef, #f8faf8 55%, #eef4f1); }
+.login-brand { display: flex; align-items: center; gap: 12px; padding: 22px 52px; background: #173c31; color: #fff; font-size: 19px; font-weight: 700; }
+.login-brand small { display: block; margin-top: 4px; color: #a6c8b7; font: 600 9px var(--mono); }
+.login-main { width: min(440px, calc(100% - 40px)); margin: 0 auto; padding: 100px 0 60px; }
+.login-intro h1 { margin: 0; font-size: 30px; }
+.login-intro > p:last-child { margin: 9px 0 26px; color: var(--muted); font-size: 13px; }
+.login-form { display: grid; gap: 18px; padding: 25px; border: 1px solid var(--line); border-top: 3px solid #355e4d; background: #fff; }
+.login-submit { width: 100%; margin-top: 4px; min-height: 42px; }
 .context-dot, .status-dot { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; }
 .context-dot { background: #8dd9a9; margin-right: 8px; }
 .workspace { max-width: 1440px; margin: auto; padding: 43px 52px 28px; }
@@ -160,6 +171,9 @@ th:nth-child(5) { width: 13%; }
 .footer-separator { color: #c4d2c8; margin: 0 4px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (max-width: 700px) {
+  .login-brand { padding: 20px; }
+  .login-main { padding-top: 64px; }
+  .account-actions { gap: 6px; }
   .topbar-inner { padding: 0 20px; min-height: 70px; }
   .workspace { padding: 32px 20px 24px; }
   .page-heading { align-items: flex-start; flex-direction: column; }

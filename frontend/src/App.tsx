@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
 import {
   Activity,
   AlertCircle,
@@ -6,6 +7,7 @@ import {
   CircleOff,
   Database,
   Network,
+  LogOut,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -15,6 +17,9 @@ import {
 } from 'lucide-react'
 import AddDeviceForm from './AddDeviceForm'
 import type { DeviceType } from './AddDeviceForm'
+import { authenticatedFetch } from './api'
+
+type Session = { token: string; username: string; role: 'admin' | 'viewer'; expiresAt: number }
 
 type DeviceStatus = 'online' | 'offline'
 
@@ -63,8 +68,8 @@ function isDevice(value: unknown): value is Device {
   )
 }
 
-async function fetchDevices(signal: AbortSignal, query = ''): Promise<Device[]> {
-  const response = await fetch(query ? `/devices?${query}` : '/devices', { signal })
+async function fetchDevices(signal: AbortSignal, token: string, query = ''): Promise<Device[]> {
+  const response = await authenticatedFetch(query ? `/devices?${query}` : '/devices', token, { signal })
   if (!response.ok) throw new Error('Unable to load devices')
   const data: unknown = await response.json()
   if (!Array.isArray(data) || !data.every(isDevice)) {
@@ -107,8 +112,8 @@ function isDeviceAnalytics(value: unknown): value is DeviceAnalytics {
   )
 }
 
-async function fetchDeviceAnalytics(signal: AbortSignal): Promise<DeviceAnalytics> {
-  const response = await fetch('/analytics/devices', { signal })
+async function fetchDeviceAnalytics(signal: AbortSignal, token: string): Promise<DeviceAnalytics> {
+  const response = await authenticatedFetch('/analytics/devices', token, { signal })
   if (!response.ok) throw new Error('Unable to load analytics')
   const data: unknown = await response.json()
   if (!isDeviceAnalytics(data)) throw new Error('Invalid analytics response')
@@ -121,7 +126,7 @@ function DeviceIcon({ type }: { type: DeviceType }) {
   return <Server size={16} aria-hidden="true" />
 }
 
-function App() {
+function Dashboard({ session, onLogout }: { session: Session; onLogout: () => void }) {
   const [inventory, setInventory] = useState<InventoryState>({ kind: 'loading' })
   const [analyticsState, setAnalyticsState] = useState<AnalyticsState>({ kind: 'loading' })
   const [refreshKey, setRefreshKey] = useState(0)
@@ -145,7 +150,7 @@ function App() {
     async function loadDevices() {
       setInventory({ kind: 'loading' })
       try {
-        const devices = await fetchDevices(controller.signal)
+        const devices = await fetchDevices(controller.signal, session.token)
         if (!controller.signal.aborted) setInventory({ kind: 'ready', devices, updatedAt: new Date() })
       } catch {
         if (!controller.signal.aborted) setInventory({ kind: 'error' })
@@ -154,7 +159,7 @@ function App() {
 
     void loadDevices()
     return () => controller.abort()
-  }, [refreshKey])
+  }, [refreshKey, session.token])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -162,7 +167,7 @@ function App() {
     async function loadAnalytics() {
       setAnalyticsState({ kind: 'loading' })
       try {
-        const analytics = await fetchDeviceAnalytics(controller.signal)
+        const analytics = await fetchDeviceAnalytics(controller.signal, session.token)
         if (!controller.signal.aborted) setAnalyticsState({ kind: 'ready', analytics })
       } catch {
         if (!controller.signal.aborted) setAnalyticsState({ kind: 'error' })
@@ -171,7 +176,7 @@ function App() {
 
     void loadAnalytics()
     return () => controller.abort()
-  }, [refreshKey])
+  }, [refreshKey, session.token])
 
   useEffect(() => {
     if (!filterQuery) return
@@ -180,7 +185,7 @@ function App() {
     async function loadFilteredDevices() {
       setFilteredInventory({ query: filterQuery, refreshKey, state: { kind: 'loading' } })
       try {
-        const devices = await fetchDevices(controller.signal, filterQuery)
+        const devices = await fetchDevices(controller.signal, session.token, filterQuery)
         if (!controller.signal.aborted) {
           setFilteredInventory({ query: filterQuery, refreshKey, state: { kind: 'ready', devices, updatedAt: new Date() } })
         }
@@ -191,7 +196,7 @@ function App() {
 
     void loadFilteredDevices()
     return () => controller.abort()
-  }, [filterQuery, refreshKey])
+  }, [filterQuery, refreshKey, session.token])
 
   const devices = inventory.kind === 'ready' ? inventory.devices : []
   const visibleInventory: InventoryState = filterQuery
@@ -215,7 +220,7 @@ function App() {
               <span className="brand-subtitle">NETWORK OPERATIONS</span>
             </div>
           </div>
-          <span className="topbar-context"><span className="context-dot" /> INVENTORY</span>
+          <div className="account-actions"><span className="topbar-context"><span className="context-dot" /> {session.username} / {session.role}</span><button className="signout-button" type="button" onClick={onLogout} title="Sign out"><LogOut size={15} aria-hidden="true" /> Sign out</button></div>
         </div>
       </header>
 
@@ -242,9 +247,9 @@ function App() {
             >
               <RefreshCw size={17} aria-hidden="true" />
             </button>
-            <button type="button" className="primary-button" onClick={() => { setSuccessMessage(''); setShowAddDevice(true) }}>
+            {session.role === 'admin' && <button type="button" className="primary-button" onClick={() => { setSuccessMessage(''); setShowAddDevice(true) }}>
               <Plus size={16} aria-hidden="true" /> Add device
-            </button>
+            </button>}
           </div>
         </div>
 
@@ -430,6 +435,7 @@ function App() {
       </main>
       {showAddDevice && (
         <AddDeviceForm
+          token={session.token}
           onClose={() => setShowAddDevice(false)}
           onCreated={(name) => {
             setShowAddDevice(false)
@@ -438,6 +444,77 @@ function App() {
           }}
         />
       )}
+    </div>
+  )
+}
+
+function App() {
+  const [session, setSession] = useState<Session | null>(null)
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    if (!session) return
+    const expire = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === session.token) {
+        setSession(null)
+        setError('Your session has expired. Sign in again.')
+      }
+    }
+    const timer = window.setTimeout(() => {
+      setSession(null)
+      setError('Your session has expired. Sign in again.')
+    }, Math.max(0, session.expiresAt - Date.now()))
+    window.addEventListener('netpulse:expired', expire)
+    return () => { window.clearTimeout(timer); window.removeEventListener('netpulse:expired', expire) }
+  }, [session])
+
+  async function handleLogin(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (submitting) return
+    setSubmitting(true)
+    setError('')
+    try {
+      const response = await fetch('/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: username.trim(), password }),
+      })
+      if (!response.ok) {
+        setError(response.status === 401 ? 'Invalid username or password.' : 'Sign in is unavailable. Try again later.')
+        return
+      }
+      const data: unknown = await response.json()
+      if (typeof data !== 'object' || data === null) throw new Error('Invalid response')
+      const result = data as Record<string, unknown>
+      if (typeof result.access_token !== 'string' || typeof result.username !== 'string' ||
+          (result.role !== 'admin' && result.role !== 'viewer') || typeof result.expires_in !== 'number' || result.expires_in <= 0) {
+        throw new Error('Invalid response')
+      }
+      setPassword('')
+      setSession({ token: result.access_token, username: result.username, role: result.role, expiresAt: Date.now() + result.expires_in * 1000 })
+    } catch {
+      setError('Unable to connect to NetPulse. Try again.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  if (session) return <Dashboard session={session} onLogout={() => { setSession(null); setPassword(''); setError('') }} />
+  return (
+    <div className="login-shell">
+      <header className="login-brand"><span className="brand-mark"><Activity size={21} aria-hidden="true" /></span><span>NetPulse <small>NETWORK OPERATIONS</small></span></header>
+      <main className="login-main">
+        <div className="login-intro"><p className="eyebrow">OPERATIONS WORKSPACE</p><h1>Sign in</h1><p>Access your network inventory.</p></div>
+        <form className="login-form" onSubmit={handleLogin}>
+          <div className="form-field"><label htmlFor="login-username">Username</label><input id="login-username" autoComplete="username" maxLength={64} required value={username} onChange={(event) => setUsername(event.target.value)} /></div>
+          <div className="form-field"><label htmlFor="login-password">Password</label><input id="login-password" type="password" autoComplete="current-password" maxLength={1024} required value={password} onChange={(event) => setPassword(event.target.value)} /></div>
+          {error && <div className="form-error" role="alert"><AlertCircle size={17} aria-hidden="true" /><span>{error}</span></div>}
+          <button type="submit" className="primary-button login-submit" disabled={submitting}>{submitting ? 'Signing in...' : 'Sign in'}</button>
+        </form>
+      </main>
     </div>
   )
 }

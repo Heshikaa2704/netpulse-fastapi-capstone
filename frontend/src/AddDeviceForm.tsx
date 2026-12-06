@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { AlertCircle, Plus, X } from 'lucide-react'
+import { authenticatedFetch } from './api'
 
 export type DeviceType = 'router' | 'switch' | 'server'
 
@@ -14,6 +15,7 @@ type DeviceFormValues = {
 type FormErrors = Partial<Record<keyof DeviceFormValues, string>>
 
 type AddDeviceFormProps = {
+  token: string
   onClose: () => void
   onCreated: (name: string) => void
 }
@@ -23,7 +25,7 @@ function isIPv4(value: string): boolean {
   return parts.length === 4 && parts.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255)
 }
 
-function AddDeviceForm({ onClose, onCreated }: AddDeviceFormProps) {
+function AddDeviceForm({ token, onClose, onCreated }: AddDeviceFormProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [values, setValues] = useState<DeviceFormValues>({ device_id: '', name: '', device_type: '', ip_address: '' })
   const [errors, setErrors] = useState<FormErrors>({})
@@ -55,7 +57,7 @@ function AddDeviceForm({ onClose, onCreated }: AddDeviceFormProps) {
 
     setIsSubmitting(true)
     try {
-      const response = await fetch('/devices', {
+      const response = await authenticatedFetch('/devices', token, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ device_id: deviceId, name, device_type: values.device_type, ip_address: ipAddress }),

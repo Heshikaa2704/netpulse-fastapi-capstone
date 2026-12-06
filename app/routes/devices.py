@@ -8,6 +8,7 @@ from app.logging_config import safe_device_id
 from app.models import AlertResponse, DeviceAnalyticsResponse, DeviceCreate, DeviceResponse, DeviceStatus, DeviceSummary, DeviceType, ProbeResponse, StatusUpdate
 from app.repositories.analytics_repository import AnalyticsRepository
 from app.repositories.sqlalchemy_device_repository import SQLAlchemyDeviceRepository
+from app.security import get_current_user, require_admin
 from app.services.device_service import DeviceService
 from app.services.probe import simulate_device_probe
 
@@ -30,6 +31,7 @@ def health() -> dict[str, Literal["ok"]]:
 
 @router.post(
     "/devices",
+    dependencies=[Depends(require_admin)],
     response_model=DeviceResponse,
     status_code=status.HTTP_201_CREATED,
     responses={409: {"description": "Device ID already exists"}},
@@ -39,7 +41,7 @@ def create_device(data: DeviceCreate, service: Service) -> DeviceResponse:
     return service.register(data)
 
 
-@router.get("/devices", response_model=list[DeviceResponse])
+@router.get("/devices", response_model=list[DeviceResponse], dependencies=[Depends(get_current_user)])
 def list_devices(
     service: Service,
     status: DeviceStatus | None = None,
@@ -51,18 +53,19 @@ def list_devices(
     return service.list(status=status, device_type=device_type, search=search, limit=limit, offset=offset)
 
 
-@router.get("/devices/summary", response_model=DeviceSummary)
+@router.get("/devices/summary", response_model=DeviceSummary, dependencies=[Depends(get_current_user)])
 def get_device_summary(service: Service) -> DeviceSummary:
     return service.get_device_summary()
 
 
-@router.get("/analytics/devices", response_model=DeviceAnalyticsResponse)
+@router.get("/analytics/devices", response_model=DeviceAnalyticsResponse, dependencies=[Depends(get_current_user)])
 def get_device_analytics(session: SessionDependency) -> DeviceAnalyticsResponse:
     return AnalyticsRepository(session).get_device_analytics()
 
 
 @router.get(
     "/devices/{device_id}",
+    dependencies=[Depends(get_current_user)],
     response_model=DeviceResponse,
     responses={404: {"description": "Device not found"}},
 )
@@ -72,6 +75,7 @@ def get_device(device_id: str, service: Service) -> DeviceResponse:
 
 @router.patch(
     "/devices/{device_id}/status",
+    dependencies=[Depends(require_admin)],
     response_model=DeviceResponse,
     responses={404: {"description": "Device not found"}},
 )
@@ -81,6 +85,7 @@ def update_status(device_id: str, data: StatusUpdate, service: Service) -> Devic
 
 @router.get(
     "/devices/{device_id}/probe",
+    dependencies=[Depends(get_current_user)],
     response_model=ProbeResponse,
     responses={404: {"description": "Device not found"}},
 )
@@ -89,6 +94,6 @@ async def probe_device(device_id: str, service: Service) -> dict[str, str | bool
     return await simulate_device_probe(device_id)
 
 
-@router.get("/alerts", response_model=list[AlertResponse])
+@router.get("/alerts", response_model=list[AlertResponse], dependencies=[Depends(get_current_user)])
 def list_alerts(service: Service) -> list[AlertResponse]:
     return service.list_alerts()

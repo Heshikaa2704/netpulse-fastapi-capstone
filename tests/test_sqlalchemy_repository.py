@@ -23,6 +23,9 @@ from app.services.device_service import DeviceService
 from scripts.seed_devices import seed_devices
 
 
+pytestmark = pytest.mark.usefixtures("authenticated_admin")
+
+
 def test_session_factory_uses_temporary_database(session_factory, tmp_path):
     assert database.engine.url.database == str(tmp_path / "test.db")
     assert session_factory.kw["bind"] is database.engine
