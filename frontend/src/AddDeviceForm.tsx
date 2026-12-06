@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { AlertCircle, Plus, X } from 'lucide-react'
-import { authenticatedFetch } from './api'
+import { authenticatedFetch, PermissionError } from './api'
 
 export type DeviceType = 'router' | 'switch' | 'server'
 
@@ -27,6 +27,7 @@ function isIPv4(value: string): boolean {
 
 function AddDeviceForm({ token, onClose, onCreated }: AddDeviceFormProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const requestRef = useRef<AbortController | null>(null)
   const [values, setValues] = useState<DeviceFormValues>({ device_id: '', name: '', device_type: '', ip_address: '' })
   const [errors, setErrors] = useState<FormErrors>({})
   const [requestError, setRequestError] = useState('')
@@ -38,6 +39,8 @@ function AddDeviceForm({ token, onClose, onCreated }: AddDeviceFormProps) {
       dialogRef.current.querySelector<HTMLInputElement>('#device-id')?.focus()
     }
   }, [])
+
+  useEffect(() => () => requestRef.current?.abort(), [])
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -56,9 +59,12 @@ function AddDeviceForm({ token, onClose, onCreated }: AddDeviceFormProps) {
     if (Object.keys(nextErrors).length > 0) return
 
     setIsSubmitting(true)
+    const controller = new AbortController()
+    requestRef.current = controller
     try {
       const response = await authenticatedFetch('/devices', token, {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ device_id: deviceId, name, device_type: values.device_type, ip_address: ipAddress }),
       })
@@ -71,10 +77,10 @@ function AddDeviceForm({ token, onClose, onCreated }: AddDeviceFormProps) {
       } else {
         onCreated(name)
       }
-    } catch {
-      setRequestError('Unable to connect to the NetPulse API. Check the connection and try again.')
+    } catch (error) {
+      if (!controller.signal.aborted) setRequestError(error instanceof PermissionError ? 'You do not have permission to add devices.' : 'Unable to connect to the NetPulse API. Check the connection and try again.')
     } finally {
-      setIsSubmitting(false)
+      if (!controller.signal.aborted) setIsSubmitting(false)
     }
   }
 

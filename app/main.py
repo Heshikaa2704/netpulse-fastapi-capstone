@@ -4,14 +4,16 @@ from time import perf_counter
 from uuid import uuid4
 
 import structlog
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from structlog.contextvars import bind_contextvars, clear_contextvars
 
-from app.db import models as db_models
+from app.config import get_settings
 from app.db.database import engine
+from app.db.migrations import initialize_database
 from app.logging_config import configure_logging, safe_device_id
 from app.routes.auth import router as auth_router
 from app.routes.devices import router
@@ -21,17 +23,31 @@ from app.services.device_service import DeviceAlreadyExistsError, DeviceNotFound
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 	configure_logging()
-	db_models.Base.metadata.create_all(bind=engine)
-	for index in db_models.AlertRow.__table__.indexes:
-		index.create(bind=engine, checkfirst=True)
+	initialize_database(engine)
 	yield
 
 
 app = FastAPI(title="NetPulse", lifespan=lifespan)
+app.add_middleware(
+	CORSMiddleware,
+	allow_origins=list(get_settings().cors_origins),
+	allow_credentials=False,
+	allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+	allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+)
 logger = structlog.get_logger("netpulse.main")
 
 
 _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def apply_security_headers(response: Response, request: Request) -> None:
+	response.headers["X-Content-Type-Options"] = "nosniff"
+	response.headers["X-Frame-Options"] = "DENY"
+	response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+	response.headers["Cache-Control"] = "no-store"
+	if request.url.scheme == "https":
+		response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
 
 @app.exception_handler(RequestValidationError)
@@ -54,12 +70,7 @@ async def request_id_middleware(request: Request, call_next):
 		response = await call_next(request)
 		status_code = response.status_code
 		response.headers["X-Request-ID"] = request_id
-		response.headers["X-Content-Type-Options"] = "nosniff"
-		response.headers["X-Frame-Options"] = "DENY"
-		response.headers["Referrer-Policy"] = "no-referrer"
-		response.headers["Cache-Control"] = "no-store"
-		if request.url.scheme == "https":
-			response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+		apply_security_headers(response, request)
 		return response
 	except Exception as error:
 		logger.exception("request_failed", error_type=type(error).__name__)
@@ -89,7 +100,9 @@ async def device_not_found_handler(request: Request, error: DeviceNotFoundError)
 async def unexpected_error_handler(request: Request, error: Exception) -> PlainTextResponse:
 	request_id = getattr(request.state, "request_id", None)
 	headers = {"X-Request-ID": request_id} if request_id else None
-	return PlainTextResponse("Internal Server Error", status_code=500, headers=headers)
+	response = PlainTextResponse("Internal Server Error", status_code=500, headers=headers)
+	apply_security_headers(response, request)
+	return response
 
 
 app.include_router(auth_router)

@@ -408,6 +408,10 @@ def test_request_rolls_back_status_and_alert_together(database_client, session_f
     response = database_client.patch("/devices/RTR-101/status", json={"status": "offline"}, headers={"X-Request-ID": "rollback-1"})
     assert response.status_code == 500
     assert response.headers["X-Request-ID"] == "rollback-1"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
+    assert response.headers["Cache-Control"] == "no-store"
     request_events = [event for event in map(json.loads, event_output.getvalue().splitlines()) if event["request_id"] == "rollback-1"]
     failures = [event for event in request_events if event["event"] == "request_failed"]
     completed = [event for event in request_events if event["event"] == "request_completed"]

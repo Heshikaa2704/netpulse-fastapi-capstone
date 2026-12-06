@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   Activity,
@@ -6,6 +6,8 @@ import {
   CheckCircle2,
   CircleOff,
   Database,
+  Eye,
+  EyeOff,
   Network,
   LogOut,
   Plus,
@@ -17,7 +19,7 @@ import {
 } from 'lucide-react'
 import AddDeviceForm from './AddDeviceForm'
 import type { DeviceType } from './AddDeviceForm'
-import { authenticatedFetch } from './api'
+import { authenticatedFetch, PermissionError } from './api'
 
 type Session = { token: string; username: string; role: 'admin' | 'viewer'; expiresAt: number }
 
@@ -42,12 +44,12 @@ type DeviceAnalytics = {
 
 type InventoryState =
   | { kind: 'loading' }
-  | { kind: 'error' }
+  | { kind: 'error'; forbidden?: boolean }
   | { kind: 'ready'; devices: Device[]; updatedAt: Date }
 
 type AnalyticsState =
   | { kind: 'loading' }
-  | { kind: 'error' }
+  | { kind: 'error'; forbidden?: boolean }
   | { kind: 'ready'; analytics: DeviceAnalytics }
 
 type FilteredInventory = {
@@ -126,6 +128,38 @@ function DeviceIcon({ type }: { type: DeviceType }) {
   return <Server size={16} aria-hidden="true" />
 }
 
+function DeviceStatusControl({ device, token, onUpdated }: { device: Device; token: string; onUpdated: () => void }) {
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  const requestRef = useRef<AbortController | null>(null)
+
+  useEffect(() => () => requestRef.current?.abort(), [])
+
+  async function changeStatus(status: DeviceStatus) {
+    if (pending || status === device.status) return
+    const controller = new AbortController()
+    requestRef.current = controller
+    setPending(true)
+    setError('')
+    try {
+      const response = await authenticatedFetch(`/devices/${encodeURIComponent(device.device_id)}/status`, token, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+        signal: controller.signal,
+      })
+      if (!response.ok) throw new Error('Status update failed')
+      if (!controller.signal.aborted) onUpdated()
+    } catch (failure) {
+      if (!controller.signal.aborted) setError(failure instanceof PermissionError ? 'You do not have permission to change status.' : 'Unable to update status. Try again.')
+    } finally {
+      if (!controller.signal.aborted) setPending(false)
+    }
+  }
+
+  return <div className="status-control"><select aria-label={`Change status for ${device.name} (${device.device_id})`} value={device.status} disabled={pending} onChange={(event) => void changeStatus(event.target.value as DeviceStatus)}><option value="online">Online</option><option value="offline">Offline</option></select>{error && <span className="status-control-error" role="alert">{error}</span>}</div>
+}
+
 function Dashboard({ session, onLogout }: { session: Session; onLogout: () => void }) {
   const [inventory, setInventory] = useState<InventoryState>({ kind: 'loading' })
   const [analyticsState, setAnalyticsState] = useState<AnalyticsState>({ kind: 'loading' })
@@ -152,8 +186,8 @@ function Dashboard({ session, onLogout }: { session: Session; onLogout: () => vo
       try {
         const devices = await fetchDevices(controller.signal, session.token)
         if (!controller.signal.aborted) setInventory({ kind: 'ready', devices, updatedAt: new Date() })
-      } catch {
-        if (!controller.signal.aborted) setInventory({ kind: 'error' })
+      } catch (error) {
+        if (!controller.signal.aborted) setInventory({ kind: 'error', forbidden: error instanceof PermissionError })
       }
     }
 
@@ -169,8 +203,8 @@ function Dashboard({ session, onLogout }: { session: Session; onLogout: () => vo
       try {
         const analytics = await fetchDeviceAnalytics(controller.signal, session.token)
         if (!controller.signal.aborted) setAnalyticsState({ kind: 'ready', analytics })
-      } catch {
-        if (!controller.signal.aborted) setAnalyticsState({ kind: 'error' })
+      } catch (error) {
+        if (!controller.signal.aborted) setAnalyticsState({ kind: 'error', forbidden: error instanceof PermissionError })
       }
     }
 
@@ -189,8 +223,8 @@ function Dashboard({ session, onLogout }: { session: Session; onLogout: () => vo
         if (!controller.signal.aborted) {
           setFilteredInventory({ query: filterQuery, refreshKey, state: { kind: 'ready', devices, updatedAt: new Date() } })
         }
-      } catch {
-        if (!controller.signal.aborted) setFilteredInventory({ query: filterQuery, refreshKey, state: { kind: 'error' } })
+      } catch (error) {
+        if (!controller.signal.aborted) setFilteredInventory({ query: filterQuery, refreshKey, state: { kind: 'error', forbidden: error instanceof PermissionError } })
       }
     }
 
@@ -285,7 +319,7 @@ function Dashboard({ session, onLogout }: { session: Session; onLogout: () => vo
             {analyticsState.kind === 'loading' && <div className="analytics-state" role="status">Loading device analytics...</div>}
             {analyticsState.kind === 'error' && (
               <div className="analytics-state analytics-error" role="alert">
-                <span>Device analytics are unavailable.</span>
+                <span>{analyticsState.forbidden ? 'You do not have permission to view analytics.' : 'Device analytics are unavailable.'}</span>
                 <button type="button" className="retry-button" onClick={() => setRefreshKey((key) => key + 1)}>Retry</button>
               </div>
             )}
@@ -324,7 +358,7 @@ function Dashboard({ session, onLogout }: { session: Session; onLogout: () => vo
               </div>
             </div>
             {analyticsState.kind === 'loading' && <div className="analytics-state" role="status">Loading alert analytics...</div>}
-            {analyticsState.kind === 'error' && <div className="analytics-state" role="status">Alert analytics are unavailable.</div>}
+            {analyticsState.kind === 'error' && <div className="analytics-state" role="status">{analyticsState.forbidden ? 'You do not have permission to view alerts.' : 'Alert analytics are unavailable.'}</div>}
             {analyticsState.kind === 'ready' && (
               <>
                 <div className="alert-totals">
@@ -405,7 +439,7 @@ function Dashboard({ session, onLogout }: { session: Session; onLogout: () => vo
           {visibleInventory.kind === 'error' && (
             <div className="state-panel state-error" role="alert">
               <AlertCircle size={20} aria-hidden="true" />
-              <div><strong>Unable to load devices</strong><p>Check that the NetPulse API is available, then try again.</p></div>
+              <div><strong>{visibleInventory.forbidden ? 'Permission denied' : 'Unable to load devices'}</strong><p>{visibleInventory.forbidden ? 'You do not have permission to view devices.' : 'Check that the NetPulse API is available, then try again.'}</p></div>
               <button type="button" className="retry-button" onClick={() => setRefreshKey((key) => key + 1)}>Try again</button>
             </div>
           )}
@@ -423,7 +457,7 @@ function Dashboard({ session, onLogout }: { session: Session; onLogout: () => vo
                       <td className="device-name">{device.name}</td>
                       <td><span className="device-type"><span className="type-icon"><DeviceIcon type={device.device_type} /></span>{device.device_type}</span></td>
                       <td className="ip-address">{device.ip_address}</td>
-                      <td><span className={`status-label ${device.status}`}><span className={`status-dot ${device.status}`} />{device.status}</span></td>
+                      <td>{session.role === 'admin' ? <DeviceStatusControl device={device} token={session.token} onUpdated={() => setRefreshKey((key) => key + 1)} /> : <span className={`status-label ${device.status}`}><span className={`status-dot ${device.status}`} />{device.status}</span>}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -454,6 +488,10 @@ function App() {
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [showPassword, setShowPassword] = useState(false)
+  const loginRequest = useRef<AbortController | null>(null)
+
+  useEffect(() => () => loginRequest.current?.abort(), [])
 
   useEffect(() => {
     if (!session) return
@@ -476,9 +514,12 @@ function App() {
     if (submitting) return
     setSubmitting(true)
     setError('')
+    const controller = new AbortController()
+    loginRequest.current = controller
     try {
       const response = await fetch('/auth/login', {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: username.trim(), password }),
       })
@@ -489,16 +530,23 @@ function App() {
       const data: unknown = await response.json()
       if (typeof data !== 'object' || data === null) throw new Error('Invalid response')
       const result = data as Record<string, unknown>
-      if (typeof result.access_token !== 'string' || typeof result.username !== 'string' ||
-          (result.role !== 'admin' && result.role !== 'viewer') || typeof result.expires_in !== 'number' || result.expires_in <= 0) {
+      if (typeof result.access_token !== 'string' || typeof result.expires_in !== 'number' || result.expires_in <= 0) {
         throw new Error('Invalid response')
       }
+      const profileResponse = await authenticatedFetch('/auth/me', result.access_token, { signal: controller.signal })
+      if (!profileResponse.ok) throw new Error('Unable to load profile')
+      const profileData: unknown = await profileResponse.json()
+      if (typeof profileData !== 'object' || profileData === null) throw new Error('Invalid profile')
+      const profile = profileData as Record<string, unknown>
+      if (typeof profile.username !== 'string' || (profile.role !== 'admin' && profile.role !== 'viewer') || profile.is_active !== true) throw new Error('Invalid profile')
+      if (controller.signal.aborted) return
       setPassword('')
-      setSession({ token: result.access_token, username: result.username, role: result.role, expiresAt: Date.now() + result.expires_in * 1000 })
-    } catch {
-      setError('Unable to connect to NetPulse. Try again.')
+      setShowPassword(false)
+      setSession({ token: result.access_token, username: profile.username, role: profile.role, expiresAt: Date.now() + result.expires_in * 1000 })
+    } catch (failure) {
+      if (!controller.signal.aborted) setError(failure instanceof PermissionError ? 'You do not have permission to access your profile.' : 'Unable to sign in to NetPulse. Try again.')
     } finally {
-      setSubmitting(false)
+      if (!controller.signal.aborted) setSubmitting(false)
     }
   }
 
@@ -510,7 +558,7 @@ function App() {
         <div className="login-intro"><p className="eyebrow">OPERATIONS WORKSPACE</p><h1>Sign in</h1><p>Access your network inventory.</p></div>
         <form className="login-form" onSubmit={handleLogin}>
           <div className="form-field"><label htmlFor="login-username">Username</label><input id="login-username" autoComplete="username" maxLength={64} required value={username} onChange={(event) => setUsername(event.target.value)} /></div>
-          <div className="form-field"><label htmlFor="login-password">Password</label><input id="login-password" type="password" autoComplete="current-password" maxLength={1024} required value={password} onChange={(event) => setPassword(event.target.value)} /></div>
+          <div className="form-field"><label htmlFor="login-password">Password</label><div className="password-input"><input id="login-password" type={showPassword ? 'text' : 'password'} autoComplete="current-password" maxLength={1024} required value={password} onChange={(event) => setPassword(event.target.value)} /><button type="button" className="password-toggle" aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword} title={showPassword ? 'Hide password' : 'Show password'} onClick={() => setShowPassword((visible) => !visible)}>{showPassword ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}</button></div></div>
           {error && <div className="form-error" role="alert"><AlertCircle size={17} aria-hidden="true" /><span>{error}</span></div>}
           <button type="submit" className="primary-button login-submit" disabled={submitting}>{submitting ? 'Signing in...' : 'Sign in'}</button>
         </form>

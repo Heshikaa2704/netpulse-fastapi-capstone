@@ -6,21 +6,36 @@ A small FastAPI network-monitoring exercise. Devices and alerts are stored in a 
 
 ## Run
 
-Install dependencies and create the demo accounts from the project root. The command prompts for separate passwords without echoing them; rerunning it leaves existing accounts unchanged. Use passwords of at least 12 characters.
+Install dependencies from the project root. Before starting the updated backend or running the user seeder against an existing database, create a private SQLite backup. The following uses SQLite's backup API and does not replace the original:
 
 ```bash
 python -m pip install -r requirements.txt
-python -m scripts.seed_demo_users
+mkdir -p "$HOME/netpulse-backups"
+umask 077
+python -c "import sqlite3, pathlib, datetime; source=sqlite3.connect('netpulse.db'); path=pathlib.Path.home()/'netpulse-backups'/('netpulse-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'.db'); backup=sqlite3.connect(path); source.backup(backup); backup.close(); source.close(); print('Backup:', path)"
 ```
 
-Set `NETPULSE_JWT_SECRET` to a persistent, randomly generated secret of at least 32 bytes in the server environment, then start the backend and frontend. Keep the key outside Git; changing it invalidates issued tokens. For local development, this creates a key for the current shell without printing it:
+On backend startup or when running the seeder, initialization adds `is_active` and `created_at` to an existing `users` table without replacing it. Existing accounts become active, and their creation time is recorded as the migration time because the original schema had no timestamp. Existing invalid roles stop initialization with an error so they can be reviewed and corrected; no user or device rows are discarded. The migration is repeatable.
+
+Copy `.env.example` to `.env` if desired, and configure `NETPULSE_JWT_SECRET` as a persistent, randomly generated secret of at least 32 bytes. `.env` is ignored by Git and loaded without overriding existing environment variables. Do not commit credentials; changing the signing key invalidates issued tokens. For local development, this creates a key for the current shell without printing it:
 
 ```bash
 export NETPULSE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
-python -m uvicorn app.main:app --reload --port 8001
 ```
 
-In a second terminal:
+Create the demo accounts yourself with the command below. It prompts for separate passwords without echoing them, requires 12 to 1024 characters, and never overwrites existing accounts or passwords. No user is created automatically at startup.
+
+```bash
+python -m scripts.seed_demo_users
+```
+
+For noninteractive local setup, supply `NETPULSE_DEMO_ADMIN_PASSWORD` and `NETPULSE_DEMO_VIEWER_PASSWORD` through a protected environment or secret manager before running the same command; clear those variables afterward. Avoid command-line arguments and shell history for real passwords. Existing users are reported and skipped.
+
+Start the backend and frontend in separate terminals:
+
+```bash
+python -m uvicorn app.main:app --reload --port 8001
+```
 
 ```bash
 cd frontend
@@ -28,9 +43,11 @@ npm install
 npm run dev
 ```
 
-Open http://127.0.0.1:5173/ to sign in as `admin` or `viewer` with the passwords entered during setup. Admins can register devices and update status; viewers have read-only access. The browser keeps the access token only in memory, so a page reload or sign-out requires signing in again. Tokens expire after 30 minutes; sign-out clears the local token but does not revoke a copied token before expiry.
+Open http://127.0.0.1:5173/ to sign in as `admin` or `viewer` with the passwords entered during setup. Admins can register devices and change status in the dashboard; viewers have read-only access. The API rechecks the user's active status and current role on every authenticated request. The browser loads the profile from `/auth/me` and keeps the access token only in memory, so a page reload or sign-out requires signing in again. Tokens expire after 30 minutes; sign-out clears the local token but does not revoke a copied token before expiry.
 
-Keep the service local for this lab. Production use requires HTTPS, a protected persistent signing key, rate limiting, a password-change/revocation mechanism, and an appropriate secret-management and account-administration process.
+`NETPULSE_CORS_ORIGINS` is a comma-separated list of explicit HTTP(S) origins, defaulting to `http://127.0.0.1:5173,http://localhost:5173`. Paths and wildcard origins are rejected. CORS permits only GET, POST, PATCH and OPTIONS with the Authorization, Content-Type and X-Request-ID headers; cookie credentials are not enabled. Restart the backend after changing origins. Missing or short JWT secrets produce an authentication configuration error rather than a fallback key.
+
+Keep the service local for this lab. Production use requires HTTPS, a protected persistent signing key, rate limiting, a password-change/revocation mechanism, and an appropriate secret-management and account-administration process. See [SECURITY_ASSESSMENT.md](SECURITY_ASSESSMENT.md) for implemented controls and remaining risks.
 
 Open http://127.0.0.1:8001/docs for the interactive API documentation. Call `POST /auth/login` with JSON containing `username` and `password`, then use Swagger's **Authorize** control with the returned access token. `/health` and login remain public; inventory, analytics, alerts, and probe routes require a token.
 FastAPI generates `/openapi.json` from the registered routes, their response metadata, and the Pydantic model schemas; Swagger UI uses that document to display the API contract.
